@@ -1986,6 +1986,9 @@ function ComputeAssembledResultsStats()
     // Compute stats:
     for (var currentStreet in assembledResults.streetResults)
     {
+        // Header chart scope = streets currently in view (additive streaming keeps off-screen data loaded but out of scope):
+        if (typeof _stream !== "undefined" && _stream.visibleStreets && !_stream.visibleStreets[currentStreet]) { continue; }
+
         var streetTotal = 0;
         for (var currentBlock in assembledResults.streetResults[currentStreet].block)
         {
