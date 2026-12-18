@@ -1,5 +1,5 @@
 // Initialize the Leaflet map, and center it on Vancouver:
-var theMap = L.map('mapid').setView([49.282252, -123.124439], 13);
+var theMap = L.map('mapid').setView([49.2825, -123.1205], 15);	// Start on downtown Vancouver, close enough that tickets stream immediately
 		
 // Add a street-style tile layer to the map (OpenStreetMap standard, token-free):
 L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
