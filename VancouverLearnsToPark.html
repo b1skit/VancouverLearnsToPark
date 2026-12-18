@@ -74,40 +74,31 @@
 				
 				<!-- Database query UI panel: -->
 				<div>
-					<h2>1) Select Parking Ticket Database to Query:</h2>
-					
-					<form action="">
-						<input type="radio" name="targetDB" value = "2011-2013" onchange="HandleParkingTicketRadioToggle(0)">Parking tickets 2011-2013<br>
-						<input type="radio" name="targetDB" value = "2014-2016" onchange="HandleParkingTicketRadioToggle(1)">Parking tickets 2014-2016<br>
-						<input type="radio" name="targetDB" value = "2017-2019" onchange="HandleParkingTicketRadioToggle(2)">Parking tickets 2017-2019<br>
-						<input type="radio" name="targetDB" value = "2020-2025" onchange="HandleParkingTicketRadioToggle(3)" checked="checked">Parking tickets 2020-2025<br>
-						<input type="radio" name="targetDB" value = "2026+" onchange="HandleParkingTicketRadioToggle(4)">Parking tickets 2026<br>
-					</form>
+<h2>1) Year Range:</h2>
 
-					<hr>
-
-					<h2>2) Select Date/Range:</h2>
-
-					<input type="text" id="datepicker"/>
-
-					<hr>
-
-					<h2>3) Optional: Specify Street</h2>
-					
-					<h3>Restrict query to a specific 100-block or street:</h3>
-					<form>
-						<input type="text" id="searchInput" value = "" placeholder="Eg. 200 Carrall St, or, Robson St, etc">
-					</form>
-
-					<hr>
-
-					<div>
-						<button class="button" name="visualizeButton" onclick="VisualizeButton()">Visualize!</button>
+					<div class="year-range-wrap">
+						<div class="year-range-label" id="yearRangeLabel">…</div>
+						<div class="year-range-slider">
+							<input type="range" id="yearRangeLow"  class="year-range-input" min="2010" max="2026" step="1" value="2025">
+							<input type="range" id="yearRangeHigh" class="year-range-input" min="2010" max="2026" step="1" value="2026">
+						</div>
+						<div class="year-range-hint">Drag the handles &mdash; they stop at each other&rsquo;s neighbouring year.<br>Tickets stream live as you pan &amp; zoom the map.</div>
 					</div>
 
 					<hr>
 
-					<h2>4) Filter Visible Data:</h2>
+					<h2>2) Optional: Find Street</h2>
+
+					<h3>Fly the map to a street:</h3>
+					<form>
+						<input type="text" id="searchInput" value = "" placeholder="Eg. Robson St, or 200 Carrall St">
+					</form>
+
+					<div id="streamStatus" class="stream-status"></div>
+
+					<hr>
+
+					<h2>3) Filter Visible Data:</h2>
 
 					<h3>Weekdays:</h3>
 					
@@ -220,6 +211,7 @@
 
 	<!-- Load the main visualization script (must happen AFTER leaflet is initialized...) -->
 	<script src="custom/visualization.js"></script>
+	<script src="custom/stream.js"></script>
 
 </body>
 </html>
