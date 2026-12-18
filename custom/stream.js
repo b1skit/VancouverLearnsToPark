@@ -546,14 +546,22 @@ function StreamPumpJobQueue()
 
 
 // ---------- Year-range slider UI ----------
+// Custom pointer-event slider (div thumbs, not input[type=range]): the usual
+// "two overlapped range inputs with pointer-events on the thumb pseudo-element"
+// trick is dead on iOS Safari (thumbs render but can't be dragged by touch).
+// Pointer Events give identical mouse/touch/pen behaviour on every platform.
 
-function StreamSliderLow()  { return Number(document.getElementById("yearRangeLow").value); }
-function StreamSliderHigh() { return Number(document.getElementById("yearRangeHigh").value); }
+var _streamSlider = { lo: 0, hi: 0 };
+
+function StreamSliderLow()  { return _streamSlider.lo; }
+function StreamSliderHigh() { return _streamSlider.hi; }
 
 function StreamSetupSlider()
 {
-	var lowSlider = document.getElementById("yearRangeLow");
-	var highSlider = document.getElementById("yearRangeHigh");
+	var wrap = document.getElementById("yearRangeSlider");
+	var lowThumb = document.getElementById("yearRangeLow");
+	var highThumb = document.getElementById("yearRangeHigh");
+	var label = document.getElementById("yearRangeLabel");
 
 	var thisYear = moment().year();
 	var minYear = 2010;
@@ -562,52 +570,103 @@ function StreamSetupSlider()
 		var knownYears = Object.keys(_stream.datasetForYear).map(Number);
 		minYear = Math.min.apply(null, knownYears);
 	}
-
-	lowSlider.min = highSlider.min = minYear;
-	lowSlider.max = highSlider.max = thisYear;
-	lowSlider.step = highSlider.step = 1;
+	var span = thisYear - minYear;
 
 	// Default: the previous year plus the current year so far (keeps first-visit portal load small)
-	highSlider.value = thisYear;
-	lowSlider.value = thisYear - 1;
+	_streamSlider.lo = thisYear - 1;
+	_streamSlider.hi = thisYear;
 
-	function enforceConstraints(changedSlider)
+	lowThumb.setAttribute("aria-valuemin", minYear);
+	lowThumb.setAttribute("aria-valuemax", thisYear);
+	highThumb.setAttribute("aria-valuemin", minYear);
+	highThumb.setAttribute("aria-valuemax", thisYear);
+
+	function yearFromClientX(clientX)
 	{
-		var lo = Number(lowSlider.value), hi = Number(highSlider.value);
+		var r = wrap.getBoundingClientRect();
+		var f = (clientX - r.left) / r.width;
+		f = Math.max(0, Math.min(1, f));
+		return minYear + Math.round(f * span);
+	}
 
-		// Handles may never overlap or cross: they stop at neighboring year ticks
-		if (lo >= hi)
-		{
-			if (changedSlider == lowSlider) { lo = hi - 1; lowSlider.value = lo; }
-			else 					{ hi = lo + 1; highSlider.value = hi; }
-		}
+	function layout()
+	{
+		var lo = _streamSlider.lo, hi = _streamSlider.hi;
+		var pctLo = (lo - minYear) / span * 100;
+		var pctHi = (hi - minYear) / span * 100;
 
-		// Keep the visual fill bar correct:
-		var pctLo = (lo - minYear) / (thisYear - minYear) * 100;
-		var pctHi = (hi - minYear) / (thisYear - minYear) * 100;
-		lowSlider.style.setProperty("--pct", pctLo + "%");
-		highSlider.style.setProperty("--pct", pctHi + "%");
+		lowThumb.style.left = pctLo + "%";
+		highThumb.style.left = pctHi + "%";
+		lowThumb.firstElementChild.textContent = lo;
+		highThumb.firstElementChild.textContent = hi;
+		lowThumb.setAttribute("aria-valuenow", lo);
+		highThumb.setAttribute("aria-valuenow", hi);
 
-		// When the handles crowd together, the one nearer the middle of the track must stay on top so it can be grabbed:
-		lowSlider.style.zIndex = (lo > (minYear + thisYear) / 2) ? 5 : 3;
-		highSlider.style.zIndex = 4;
+		// When handles are 1 year apart their year bubbles anchor away from each other instead of overlapping:
+		wrap.classList.toggle("tight", hi - lo <= 1);
 
-		document.getElementById("yearRangeLabel").textContent = lo + " \u2013 " + hi;
+		// The handle nearer the far (crowded) end rides on top so it can always be grabbed:
+		lowThumb.style.zIndex = (lo > (minYear + thisYear) / 2) ? 6 : 4;
+		highThumb.style.zIndex = 5;
+
+		label.textContent = lo + " \u2013 " + hi;
 		document.body.style.setProperty("--stream-pct-lo", pctLo + "%");
 		document.body.style.setProperty("--stream-pct-hi", pctHi + "%");
 	}
 
-	function onSliderInput(changedSlider)
+	function setYears(which, year, skipRefresh)
 	{
-		enforceConstraints(changedSlider);
+		// Handles may never overlap or cross: they stop at the other's neighbouring year
+		if (which == "lo") { _streamSlider.lo = Math.max(minYear, Math.min(year, _streamSlider.hi - 1)); }
+		else               { _streamSlider.hi = Math.min(thisYear, Math.max(year, _streamSlider.lo + 1)); }
+		layout();
+		if (skipRefresh) { return; }
 		clearTimeout(_stream.sliderTimer);
 		_stream.sliderTimer = setTimeout(function() { StreamRefreshView(true); }, STREAM_SLIDER_DEBOUNCE_MS);
 	}
+	_stream.setSliderYears = setYears;	// test hook
 
-	lowSlider.addEventListener("input", function() { onSliderInput(lowSlider); });
-	highSlider.addEventListener("input", function() { onSliderInput(highSlider); });
+	function attachDrag(thumb, which)
+	{
+		thumb.addEventListener("pointerdown", function(downEv) 
+		{
+			downEv.preventDefault();
+			try { thumb.setPointerCapture(downEv.pointerId); } catch (e) {}
 
-	enforceConstraints(lowSlider);
+			function onMove(moveEv) { setYears(which, yearFromClientX(moveEv.clientX)); }
+			function onUp(upEv) 
+			{
+				thumb.removeEventListener("pointermove", onMove);
+				thumb.removeEventListener("pointerup", onUp);
+				thumb.removeEventListener("pointercancel", onUp);
+				try { thumb.releasePointerCapture(upEv.pointerId); } catch (e) {}
+			}
+			thumb.addEventListener("pointermove", onMove);
+			thumb.addEventListener("pointerup", onUp);
+			thumb.addEventListener("pointercancel", onUp);
+		});
+
+		thumb.addEventListener("keydown", function(keyEv) 
+		{
+			var cur = which == "lo" ? _streamSlider.lo : _streamSlider.hi;
+			if (keyEv.key == "ArrowLeft")  { setYears(which, cur - 1); keyEv.preventDefault(); }
+			else if (keyEv.key == "ArrowRight") { setYears(which, cur + 1); keyEv.preventDefault(); }
+			else if (keyEv.key == "Home")  { setYears(which, minYear); keyEv.preventDefault(); }
+			else if (keyEv.key == "End")   { setYears(which, thisYear); keyEv.preventDefault(); }
+		});
+	}
+	attachDrag(lowThumb, "lo");
+	attachDrag(highThumb, "hi");
+
+	// Tapping/clicking an empty part of the track moves the nearest handle there:
+	wrap.addEventListener("pointerdown", function(ev) 
+	{
+		if (ev.target != wrap) { return; }
+		var y = yearFromClientX(ev.clientX);
+		setYears(Math.abs(y - _streamSlider.lo) <= Math.abs(y - _streamSlider.hi) ? "lo" : "hi", y);
+	});
+
+	layout();
 }
 
 

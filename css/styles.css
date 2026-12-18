@@ -247,7 +247,7 @@ p.checkbox_and_label label
 {
 	position: relative;
 	height: 34px;
-	margin: 0 2px;
+	margin: 0 16px;
 }
 
 .year-range-slider::before
@@ -265,46 +265,50 @@ p.checkbox_and_label label
 		#d8d8d8 var(--stream-pct-hi, 100%), #d8d8d8 100%);
 }
 
-.year-range-input
+.year-range-thumb
 {
 	position: absolute;
-	left: 0;
-	width: 100%;
-	top: 0;
-	height: 34px;
-	margin: 0;
-	background: none;
+	top: 7px;
+	width: 22px;
+	height: 22px;
+	margin-left: -11px;
+	border-radius: 50%;
+	background: #2a7f62;
+	border: 2px solid white;
+	box-shadow: 0 1px 4px rgba(0,0,0,0.4);
+	cursor: pointer;
+	touch-action: none;
+}
+
+.year-range-thumb:focus
+{
+	outline: 2px solid #1c5a45;
+	outline-offset: 2px;
+}
+
+.year-range-bubble
+{
+	position: absolute;
+	bottom: 26px;
+	left: 50%;
+	transform: translateX(-50%);
+	font-size: 11px;
+	font-weight: bold;
+	color: #2a7f62;
+	white-space: nowrap;
+	background: rgba(255,255,255,0.85);
+	padding: 0 3px;
+	border-radius: 3px;
 	pointer-events: none;
-	-webkit-appearance: none;
-	appearance: none;
 }
 
-.year-range-input::-webkit-slider-thumb
-{
-	pointer-events: auto;
-	margin-top: 0;
-	-webkit-appearance: none;
-	appearance: none;
-	width: 20px;
-	height: 20px;
-	border-radius: 50%;
-	background: #2a7f62;
-	border: 2px solid white;
-	box-shadow: 0 1px 4px rgba(0,0,0,0.4);
-	cursor: pointer;
-}
+.year-range-slider.tight .year-range-thumb:first-of-type .year-range-bubble { transform: translateX(-92%); }
+.year-range-slider.tight .year-range-thumb:last-of-type  .year-range-bubble { transform: translateX(-8%); }
 
-.year-range-input::-moz-range-thumb
-{
-	pointer-events: auto;
-	width: 20px;
-	height: 20px;
-	border-radius: 50%;
-	background: #2a7f62;
-	border: 2px solid white;
-	box-shadow: 0 1px 4px rgba(0,0,0,0.4);
-	cursor: pointer;
-}
+/* Handles 1 year apart: nudge the left one further out so the pair reads as TWO grips, not one blob */
+.year-range-slider.tight .year-range-thumb:first-of-type { margin-left: -28px; }
+
+.year-range-slider { touch-action: pan-y; }
 
 .year-range-hint
 {
