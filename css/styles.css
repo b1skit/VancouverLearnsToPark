@@ -229,3 +229,107 @@ p.checkbox_and_label label
 	color:White; 
 	font-size: 32px;
 }
+/* ---------- Live streaming UI (custom/stream.js) ---------- */
+.year-range-wrap
+{
+	padding: 2px 6px 0 6px;
+}
+
+.year-range-label
+{
+	font-size: 22px;
+	font-weight: bold;
+	text-align: center;
+	margin-bottom: 2px;
+}
+
+.year-range-slider
+{
+	position: relative;
+	height: 34px;
+	margin: 0 2px;
+}
+
+.year-range-slider::before
+{
+	content: "";
+	position: absolute;
+	left: 0;
+	right: 0;
+	top: 15px;
+	height: 5px;
+	border-radius: 3px;
+	background: linear-gradient(to right,
+		#d8d8d8 0%, #d8d8d8 var(--stream-pct-lo, 90%),
+		#2a7f62 var(--stream-pct-lo, 90%), #2a7f62 var(--stream-pct-hi, 100%),
+		#d8d8d8 var(--stream-pct-hi, 100%), #d8d8d8 100%);
+}
+
+.year-range-input
+{
+	position: absolute;
+	left: 0;
+	width: 100%;
+	top: 0;
+	height: 34px;
+	margin: 0;
+	background: none;
+	pointer-events: none;
+	-webkit-appearance: none;
+	appearance: none;
+}
+
+.year-range-input::-webkit-slider-thumb
+{
+	pointer-events: auto;
+	margin-top: 0;
+	-webkit-appearance: none;
+	appearance: none;
+	width: 20px;
+	height: 20px;
+	border-radius: 50%;
+	background: #2a7f62;
+	border: 2px solid white;
+	box-shadow: 0 1px 4px rgba(0,0,0,0.4);
+	cursor: pointer;
+}
+
+.year-range-input::-moz-range-thumb
+{
+	pointer-events: auto;
+	width: 20px;
+	height: 20px;
+	border-radius: 50%;
+	background: #2a7f62;
+	border: 2px solid white;
+	box-shadow: 0 1px 4px rgba(0,0,0,0.4);
+	cursor: pointer;
+}
+
+.year-range-hint
+{
+	font-size: 12px;
+	color: #555;
+	line-height: 1.35;
+	margin-top: 2px;
+}
+
+.stream-status
+{
+	font-style: italic;
+	font-size: 13px;
+	min-height: 16px;
+	margin-top: 6px;
+	color: #333;
+}
+
+.stream-hint
+{
+	background: rgba(255,255,255,0.94);
+	padding: 10px 14px;
+	border-radius: 6px;
+	font-size: 13px;
+	line-height: 1.4;
+	max-width: 240px;
+	box-shadow: 0 1px 5px rgba(0,0,0,0.25);
+}

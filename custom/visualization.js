@@ -239,7 +239,7 @@ function addUser() {
 
 // Setup the date picker:
 var _dateHasChanged = true;
-HandleParkingTicketRadioToggle(3); // Call the handler, and pass index 3 to configure the UI for the 2020-2025 DB
+// Live streaming (custom/stream.js) replaces the radio-button + date-picker initialization
 
 
 // Set up input box listener for "enter" key
@@ -251,7 +251,14 @@ document.getElementById("searchInput").addEventListener
         if (event.keyCode === 13)	// 13 == "enter" key
         {
             event.preventDefault();
-            VisualizeButton();
+            if (window.StreamSearchJump)
+            {
+                StreamSearchJump(document.getElementById("searchInput").value);
+            }
+            else
+            {
+                VisualizeButton();
+            }
             document.getElementById("searchInput").value = "";
         }
     }
@@ -1896,10 +1903,18 @@ function FormatNiceNameString(rawName)
 }
 
 
-// Helper function: Reads the current date from the date picker, and assembles it into a pretty string for display
+// Helper function: Assembles the current year-range slider selection into a pretty string for display
 function GetPrettyDateString()
 {
-    var dateParts 	= datePicker.toString('YYYY-MM-DD').split('-');
+    if (window.StreamSliderLow && window.StreamSliderHigh)
+    {
+        var lowYear = StreamSliderLow(), highYear = StreamSliderHigh();
+        var firstDate = moment(lowYear + "-01-01", 'YYYY-MM-DD').format('DD MMM YYYY');
+        var secondDate = " - " + moment(highYear + "-12-31", 'YYYY-MM-DD').format('DD MMM YYYY');
+        return firstDate + secondDate;
+    }
+
+    var dateParts = datePicker.toString('YYYY-MM-DD').split('-');
 
     var firstDate 	= dateParts[0] + "-" + dateParts[1] + "-" + dateParts[2];
     firstDate 		= moment(firstDate, 'YYYY-MM-DD').format('DD MMM YYYY');
@@ -1943,205 +1958,17 @@ async function AssembleResultsDict(targetStreet)
         window.alert("The current search has returned " + streetCenters.nhits + " street records, greater than the max of " + MAX_SEARCH_ROWS + ". Some data has been lost, try searching a smaller area.");
     }
 
-    var streetNames = []; // Used for building parking ticket DB query string
-    for (i = 0; i < streetCenters.records.length; i++)
-    {
-        // Get the streetname and block number
-        var currentBlock;
-        var currentStreetName; 		// (eg. "CARRALL ST")
-        var isDoubleBlock = false;	// Is this multiple blocks in 1 record? (Eg. 3900-4000 GRANVILLE ST)
-        var secondBlockNumber = -1;	// Used to hold the second block number, if we need to create duplicate records
-        if (/\d/.test(streetCenters.records[i].fields.hblock))
-        {
-            currentBlock 		= streetCenters.records[i].fields.hblock.split(" ")[0]; // First element is the street number: 100, 800-900 etc
-            if (/(-)/.test(currentBlock)) // Check for double blocks (eg. 800-900)
-            {
-                blockNums 			= currentBlock.split("-");
-                currentBlock 		= blockNums[0];
-                secondBlockNumber 	= blockNums[1];
-                isDoubleBlock 		= true;
-            }
+    var streetNames = AssembleStreetGeometry(streetCenters);	// Parses street centerline records into assembledResults geometry
 
-            currentStreetName 	= streetCenters.records[i].fields.hblock.substr( streetCenters.records[i].fields.hblock.indexOf(" ") + 1, streetCenters.records[i].fields.hblock.length);
-        }
-        else // Street name does not contain a number (eg. "Granville Bridge")
-        {
-            currentBlock		= streetCenters.records[i].fields.hblock;
-            currentStreetName	= streetCenters.records[i].fields.hblock;
-        }
-
-        currentStreetName = CleanseStreetNameString(currentStreetName);
-        
-        var simpleName = GetSimpleStreetName(currentStreetName);
-        
-        var fullName = FormatNiceNameString(currentStreetName);
-
-        currentStreetName = simpleName;
-
-        // Insert a street if it's not already in our results dictionary:
-        if (!assembledResults.streetResults[currentStreetName])
-        {					
-            assembledResults.streetResults[currentStreetName] = 
-            {
-                block 		: {}
-            };
-
-            // Store the nicely formatted name:
-            assembledResults.streetResults[currentStreetName].fullName = fullName;
-        }
-
-        // Add it to our list of (unique) street names, so we can query the parking ticket DB later
-        if (!streetNames.includes(simpleName))
-        {
-            streetNames.push(simpleName);
-        }
-        
-        if (!assembledResults.streetResults[currentStreetName].block[currentBlock])
-        {				
-            assembledResults.streetResults[currentStreetName].block[currentBlock] =
-            {
-                latLngs 			: [],	// LatLngs for drawing street centerlines
-                midPoint			: null,	// Single, averaged latLng point for the middle of a block
-                infractions 		: [],	// Array of tickets for the current block
-                alreadyProcessed 	: false,	// Flag: Is this entry new, or did it already exist? 
-            }
-        }
-
-        // Assemble the coordinates in the correct format. NOTE: We need to reverse the lat/lng coordinates
-        var latLngs = [];
-        for (j = 0; j < streetCenters.records[i].fields.geom.coordinates.length; j++)
-        {
-            latLngs = latLngs.concat( 
-                [
-                    [ streetCenters.records[i].fields.geom.coordinates[j][1], streetCenters.records[i].fields.geom.coordinates[j][0] ] // Need to reverse the order, for some reason
-                ]
-            );
-        }
-
-        if (assembledResults.streetResults[currentStreetName].block[currentBlock].alreadyProcessed == false)
-        {
-            assembledResults.streetResults[currentStreetName].block[currentBlock].latLngs.push(latLngs); // Push as nested arrays, to handle edge cases where streets aren't divided by block # (eg. bridges, which only have 1 "block")
-        }
-        else
-        {
-            var matchingLatLngs = [];
-            for (currentLatLng = 0; currentLatLng < latLngs.length; currentLatLng++) 
-            {
-                matchingLatLngs[currentLatLng] = false;
-
-                for (existingLatLngArr = 0; existingLatLngArr < assembledResults.streetResults[currentStreetName].block[currentBlock].latLngs.length; existingLatLngArr++)
-                {
-                    for (existingLatLng = 0; existingLatLng < assembledResults.streetResults[currentStreetName].block[currentBlock].latLngs[existingLatLngArr].length; existingLatLng++)
-                    {
-                        if
-                        (
-                            latLngs[currentLatLng][0] == assembledResults.streetResults[currentStreetName].block[currentBlock].latLngs[existingLatLngArr][existingLatLng][0] &&
-                            latLngs[currentLatLng][1] == assembledResults.streetResults[currentStreetName].block[currentBlock].latLngs[existingLatLngArr][existingLatLng][1]
-                        )
-                        {
-                            matchingLatLngs[currentLatLng] = true;
-                            break;
-                        }
-                    }
-                    if (matchingLatLngs[currentLatLng] == true)
-                    {
-                        break;
-                    }
-                }
-
-                if (matchingLatLngs[currentLatLng] == false)
-                {
-                    assembledResults.streetResults[currentStreetName].block[currentBlock].latLngs.push(latLngs); // Push as nested arrays, to handle edge cases where streets aren't divided by block # (eg. bridges, which only have 1 "block")
-                    // console.log("length af: " + assembledResults.streetResults[currentStreetName].block[currentBlock].latLngs.length);
-                    break;
-                }
-
-            }
-            
-        } // End existing latLng check
-
-        // Now that we've created a full record, make copies of any missing blocks between our double blocks:
-        if (isDoubleBlock)
-        {
-            var missingBlockNum = secondBlockNumber;
-            while(missingBlockNum > currentBlock) // Fill in missing blocks in units of 100
-            {
-                // FIX: Force a "deep" copy by converting to/from JSON. TODO: Handle this more efficiently
-                assembledResults.streetResults[currentStreetName].block[missingBlockNum] = JSON.parse( JSON.stringify( assembledResults.streetResults[currentStreetName].block[currentBlock] ) ); 
-
-                missingBlockNum -= 100;
-            }
-        }
-    }
-
-    // Compute the midpoints of each block's centerline:
-    ComputeLatLngMidpoints(assembledResults.streetResults);		
-
-    // Get the associated parking ticket data for the current block. 
-    var tickeResults = await QueryParkingTicketDB(streetNames, GetSelectedParkingTicketDBURL()); // TEMPORARILY omit the status filters, for now...
+    // Get the associated parking ticket data for the current streets. (LEGACY PATH: see custom/stream.js)
+    var tickeResults = await QueryParkingTicketDB(streetNames, GetSelectedParkingTicketDBURL());
 
     if (tickeResults.nhits > MAX_SEARCH_ROWS)
     {
         window.alert("The current search has returned " + tickeResults.nhits + " parking ticket records, greater than the max of " + MAX_SEARCH_ROWS + ". Some data has been lost, try searching a smaller area or date range.");
     }
-    
-    var debugMissedStreetEntries = 0;
-    var debugMissedBlockEntries = 0;
 
-    // Add parking ticket data to our results dictionary:
-    for (i = 0; i < tickeResults.records.length; i++)
-    {
-        var streetNameKey = CleanseStreetNameString(tickeResults.records[i].fields.street);
-
-        streetNameKey = GetSimpleStreetName(streetNameKey);		
-
-        if (assembledResults.streetResults[streetNameKey])
-        {
-            if (assembledResults.streetResults[streetNameKey].block[tickeResults.records[i].fields.block])
-            {
-                // Check: Has this infraction already been added?
-                var containsID = false;
-                for (currentInfraction = 0; currentInfraction < assembledResults.streetResults[streetNameKey].block[tickeResults.records[i].fields.block].infractions.length; currentInfraction++)
-                {
-                    if (assembledResults.streetResults[streetNameKey].block[tickeResults.records[i].fields.block].infractions[currentInfraction].id == tickeResults.records[i].recordid)
-                    {
-                        containsID = true;
-                        break;
-                    }
-                }
-                // If not, add it:
-                if (!containsID)
-                {
-                    assembledResults.streetResults[streetNameKey].block[tickeResults.records[i].fields.block].infractions.push
-                    (
-                        {
-                            bylaw 			: tickeResults.records[i].fields.bylaw,
-                            infractiontext	: tickeResults.records[i].fields.infractiontext,
-                            section			: tickeResults.records[i].fields.section,
-                            status 			: tickeResults.records[i].fields.status,
-                            
-                            year			: tickeResults.records[i].fields.year,
-                            month			: tickeResults.records[i].fields.entrydate.split("-")[1],
-                            day				: tickeResults.records[i].fields.entrydate.split("-")[2],
-                            weekday			: moment(tickeResults.records[i].fields.entrydate).day(),	// 0 = Sunday, 1 = Monday, ..., 6 = Saturday
-
-                            id				: tickeResults.records[i].recordid,	// Use the identifier rather than hashing our own
-                        }
-                    );
-                }
-            }
-            // DEBUG:
-            else
-            {
-                debugMissedBlockEntries++;
-            }
-        }
-        // DEBUG:
-        else
-        {
-            debugMissedStreetEntries++;
-        }
-    }
+    AppendTicketsToResults(tickeResults.records);
 
     // Trigger stats computations:
     ComputeAssembledResultsStats();
@@ -2288,4 +2115,212 @@ function GetBoundsAsSearchString()
     searchString += topLeft + comma + botLeft + comma + botRight + comma + topRight;
     
     return searchString;
+}
+
+// ---- Extracted for live streaming (custom/stream.js): parse street centerline records into geometry ----
+function AssembleStreetGeometry(streetCenters)
+{
+    var streetNames = []; // Used for building parking ticket DB query string
+    for (i = 0; i < streetCenters.records.length; i++)
+    {
+        // Get the streetname and block number
+        var currentBlock;
+        var currentStreetName; 		// (eg. "CARRALL ST")
+        var isDoubleBlock = false;	// Is this multiple blocks in 1 record? (Eg. 3900-4000 GRANVILLE ST)
+        var secondBlockNumber = -1;	// Used to hold the second block number, if we need to create duplicate records
+        if (/\d/.test(streetCenters.records[i].fields.hblock))
+        {
+            currentBlock 		= streetCenters.records[i].fields.hblock.split(" ")[0]; // First element is the street number: 100, 800-900 etc
+            if (/(-)/.test(currentBlock)) // Check for double blocks (eg. 800-900)
+            {
+                blockNums 			= currentBlock.split("-");
+                currentBlock 		= blockNums[0];
+                secondBlockNumber 	= blockNums[1];
+                isDoubleBlock 		= true;
+            }
+
+            currentStreetName 	= streetCenters.records[i].fields.hblock.substr( streetCenters.records[i].fields.hblock.indexOf(" ") + 1, streetCenters.records[i].fields.hblock.length);
+        }
+        else // Street name does not contain a number (eg. "Granville Bridge")
+        {
+            currentBlock		= streetCenters.records[i].fields.hblock;
+            currentStreetName	= streetCenters.records[i].fields.hblock;
+        }
+
+        currentStreetName = CleanseStreetNameString(currentStreetName);
+        
+        var simpleName = GetSimpleStreetName(currentStreetName);
+        
+        var fullName = FormatNiceNameString(currentStreetName);
+
+        currentStreetName = simpleName;
+
+        // Insert a street if it's not already in our results dictionary:
+        if (!assembledResults.streetResults[currentStreetName])
+        {					
+            assembledResults.streetResults[currentStreetName] = 
+            {
+                block 		: {}
+            };
+
+            // Store the nicely formatted name:
+            assembledResults.streetResults[currentStreetName].fullName = fullName;
+        }
+
+        // Add it to our list of (unique) street names, so we can query the parking ticket DB later
+        if (!streetNames.includes(simpleName))
+        {
+            streetNames.push(simpleName);
+        }
+        
+        if (!assembledResults.streetResults[currentStreetName].block[currentBlock])
+        {				
+            assembledResults.streetResults[currentStreetName].block[currentBlock] =
+            {
+                latLngs 			: [],	// LatLngs for drawing street centerlines
+                midPoint			: null,	// Single, averaged latLng point for the middle of a block
+                infractions 		: [],	// Array of tickets for the current block
+                alreadyProcessed 	: false,	// Flag: Is this entry new, or did it already exist? 
+            }
+        }
+
+        // Assemble the coordinates in the correct format. NOTE: We need to reverse the lat/lng coordinates
+        var latLngs = [];
+        for (j = 0; j < streetCenters.records[i].fields.geom.coordinates.length; j++)
+        {
+            latLngs = latLngs.concat( 
+                [
+                    [ streetCenters.records[i].fields.geom.coordinates[j][1], streetCenters.records[i].fields.geom.coordinates[j][0] ] // Need to reverse the order, for some reason
+                ]
+            );
+        }
+
+        if (assembledResults.streetResults[currentStreetName].block[currentBlock].alreadyProcessed == false)
+        {
+            assembledResults.streetResults[currentStreetName].block[currentBlock].latLngs.push(latLngs); // Push as nested arrays, to handle edge cases where streets aren't divided by block # (eg. bridges, which only have 1 "block")
+        }
+        else
+        {
+            var matchingLatLngs = [];
+            for (currentLatLng = 0; currentLatLng < latLngs.length; currentLatLng++) 
+            {
+                matchingLatLngs[currentLatLng] = false;
+
+                for (existingLatLngArr = 0; existingLatLngArr < assembledResults.streetResults[currentStreetName].block[currentBlock].latLngs.length; existingLatLngArr++)
+                {
+                    for (existingLatLng = 0; existingLatLng < assembledResults.streetResults[currentStreetName].block[currentBlock].latLngs[existingLatLngArr].length; existingLatLng++)
+                    {
+                        if
+                        (
+                            latLngs[currentLatLng][0] == assembledResults.streetResults[currentStreetName].block[currentBlock].latLngs[existingLatLngArr][existingLatLng][0] &&
+                            latLngs[currentLatLng][1] == assembledResults.streetResults[currentStreetName].block[currentBlock].latLngs[existingLatLngArr][existingLatLng][1]
+                        )
+                        {
+                            matchingLatLngs[currentLatLng] = true;
+                            break;
+                        }
+                    }
+                    if (matchingLatLngs[currentLatLng] == true)
+                    {
+                        break;
+                    }
+                }
+
+                if (matchingLatLngs[currentLatLng] == false)
+                {
+                    assembledResults.streetResults[currentStreetName].block[currentBlock].latLngs.push(latLngs); // Push as nested arrays, to handle edge cases where streets aren't divided by block # (eg. bridges, which only have 1 "block")
+                    // console.log("length af: " + assembledResults.streetResults[currentStreetName].block[currentBlock].latLngs.length);
+                    break;
+                }
+
+            }
+            
+        } // End existing latLng check
+
+        // Now that we've created a full record, make copies of any missing blocks between our double blocks:
+        if (isDoubleBlock)
+        {
+            var missingBlockNum = secondBlockNumber;
+            while(missingBlockNum > currentBlock) // Fill in missing blocks in units of 100
+            {
+                // FIX: Force a "deep" copy by converting to/from JSON. TODO: Handle this more efficiently
+                assembledResults.streetResults[currentStreetName].block[missingBlockNum] = JSON.parse( JSON.stringify( assembledResults.streetResults[currentStreetName].block[currentBlock] ) ); 
+
+                missingBlockNum -= 100;
+            }
+        }
+    }
+
+    // Compute the midpoints of each block's centerline:
+    ComputeLatLngMidpoints(assembledResults.streetResults);		
+
+    _stream.lastStreetNames = streetNames;
+    return streetNames;
+}
+
+
+// ---- Extracted for live streaming (custom/stream.js): append raw ticket records into assembledResults ----
+function AppendTicketsToResults(records)
+{
+    var debugMissedStreetEntries = 0;
+    var debugMissedBlockEntries = 0;
+
+    // Add parking ticket data to our results dictionary:
+    for (i = 0; i < records.length; i++)
+    {
+        var streetNameKey = CleanseStreetNameString(records[i].fields.street);
+
+        streetNameKey = GetSimpleStreetName(streetNameKey);		
+
+        if (assembledResults.streetResults[streetNameKey])
+        {
+            if (assembledResults.streetResults[streetNameKey].block[records[i].fields.block])
+            {
+                var currentBlockObj = assembledResults.streetResults[streetNameKey].block[records[i].fields.block];
+
+                // O(1) duplicate index (a linear scan here froze the page once datasets grew past a few thousand tickets per block)
+                if (!currentBlockObj._idSet)
+                {
+                    currentBlockObj._idSet = {};
+                    for (var existingI = 0; existingI < currentBlockObj.infractions.length; existingI++)
+                    {
+                        currentBlockObj._idSet[currentBlockObj.infractions[existingI].id] = true;
+                    }
+                }
+
+                // If the ticket isn't already in, add it:
+                if (!currentBlockObj._idSet[records[i].recordid])
+                {
+                    currentBlockObj._idSet[records[i].recordid] = true;
+                    currentBlockObj.infractions.push
+                    (
+                        {
+                            bylaw 			: records[i].fields.bylaw,
+                            infractiontext	: records[i].fields.infractiontext,
+                            section			: records[i].fields.section,
+                            status 			: records[i].fields.status,
+                            
+                            year			: records[i].fields.year,
+                            month			: records[i].fields.entrydate.split("-")[1],
+                            day				: records[i].fields.entrydate.split("-")[2],
+                            weekday			: moment(records[i].fields.entrydate).day(),	// 0 = Sunday, 1 = Monday, ..., 6 = Saturday
+
+                            id				: records[i].recordid,	// Use the identifier rather than hashing our own
+                        }
+                    );
+                }
+            }
+            // DEBUG:
+            else
+            {
+                debugMissedBlockEntries++;
+            }
+        }
+        // DEBUG:
+        else
+        {
+            debugMissedStreetEntries++;
+        }
+    }
+
 }
