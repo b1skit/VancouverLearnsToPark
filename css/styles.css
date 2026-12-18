@@ -337,3 +337,9 @@ p.checkbox_and_label label
 	max-width: 240px;
 	box-shadow: 0 1px 5px rgba(0,0,0,0.25);
 }
+
+/* No loading spinner on the map (Adam: remove it). Covers the legacy dormant code paths too */
+#mapid > .spinner
+{
+	display: none !important;
+}

@@ -391,7 +391,6 @@ async function StreamRefreshView(rangeChanged)
 	{
 		StreamShowHint("<b>Zoom in to stream parking-ticket data</b><br>Every year, every street &mdash; loads live as you pan");
 		StreamUpdateStatus("");
-		theMap.spin(StreamQueueBusy());	// Already-loaded streets stay visible; the spinner reflects the queue, not the gate
 		return;
 	}
 	StreamShowHint("");
@@ -420,7 +419,6 @@ async function StreamRefreshView(rangeChanged)
 		InitializeResultsDict();
 	}
 
-	theMap.spin(true);
 
 	try
 	{
@@ -554,7 +552,6 @@ async function StreamRefreshView(rangeChanged)
 			if (warmFromCache > 0 || _stream.firstStreamDone) { idleParts.push("All data cached \u2014 instant"); }
 			if (omittedStreets > 0) { idleParts.push(omittedStreets + " farther streets not loaded \u2014 zoom in for detail"); }
 			StreamUpdateStatus(idleParts.join(" \u00b7 "));
-			theMap.spin(StreamQueueBusy());
 		}
 		else
 		{
@@ -575,9 +572,8 @@ async function StreamRefreshView(rangeChanged)
 	catch (err)
 	{
 		// The portal is unreachable (network, WAF, gateway hiccup): honest message + exponential auto-retry.
-		// Previously this rejection escaped silently and the spinner spun forever with nothing on the map.
+		// Previously this rejection escaped silently and users saw an endless loading indicator with nothing on the map.
 		console.warn("stream.js: view refresh failed", String(err).slice(0, 140));
-		theMap.spin(false);
 		var secs = Math.round(_stream.retryDelay / 1000);
 		StreamUpdateStatus("\u26A0 Can\u2019t reach the city portal \u2014 retrying in " + secs + "s");
 		var delay = _stream.retryDelay;
@@ -811,7 +807,7 @@ function StreamOnQueueDrained()
 {
 	if (_stream.runningCount > 0 || _stream.pendingJobs.length > 0) { return; }
 
-	if (_stream.failRetryTimer) { theMap.spin(true); return; }
+	if (_stream.failRetryTimer) { return; }
 
 	if (_stream.failedJobs.length > 0)
 	{
@@ -831,13 +827,11 @@ function StreamOnQueueDrained()
 				}
 			StreamPumpJobQueue();
 		}, STREAM_FAIL_RETRY_MS);
-		theMap.spin(true);
 		return;
 	}
 
-	if (_stream.retryTimer) { return; }	// unreachable-portal backoff owns the spinner and its own message
+	if (_stream.retryTimer) { return; }	// unreachable-portal backoff owns its own countdown message
 
-	theMap.spin(false);
 }
 
 
