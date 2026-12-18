@@ -1,16 +1,13 @@
 // Initialize the Leaflet map, and center it on Vancouver:
 var theMap = L.map('mapid').setView([49.282252, -123.124439], 13);
 		
-// Add a MapBox streets tile layer to the map:
-L.tileLayer('https://api.mapbox.com/styles/v1/{id}/tiles/{z}/{x}/{y}?access_token={accessToken}', {
-	attribution	: '© <a href="https://www.mapbox.com/about/maps/">Mapbox</a> © <a href="http://www.openstreetmap.org/copyright">OpenStreetMap</a> <strong><a href="https://www.mapbox.com/map-feedback/" target="_blank">Improve this map</a></strong>',
-	tileSize	: 512,
-	minZoom		: 14,
-	maxZoom		: 18,	// Snapped to MAX_LOAD_ZOOM when VisualizeButton() is called
-	zoomControl	: true,
-	zoomOffset	: -1,
-	id			: 'mapbox/streets-v11',
-	accessToken	: 'pk.eyJ1IjoiYjFza2l0IiwiYSI6ImNrMG9ubHd4bjBjcHAzbWp3d2NwdWdoNDYifQ.gopNAShvK6AlH1_qJaWo5w'
+// Add a street-style tile layer to the map (OpenStreetMap standard, token-free):
+L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+	attribution	: '© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
+	minZoom		: 11,
+	maxZoom		: 19,	// Snapped to MAX_LOAD_ZOOM when VisualizeButton() is called
+	maxNativeZoom	: 19,
+	zoomControl	: true
 }).addTo(theMap);
 
 theMap.zoomControl.setPosition('bottomright'); // Position the zoom controls in the same place as Google maps
@@ -334,12 +331,12 @@ function AddSectionLegend(bylawNumber, infractionText)
     legend.onAdd = function(theMap) 
     {
         var div = L.DomUtil.create("div", "legend");
-        div.innerHTML += "<h4>Bylaw " + BYLAW_NAMES[bylawNumber] + "<br>Infraction Sections for all Tickets Issued on " + assembledResults.streetResults[_currentSelectedStreet].fullName;
+        div.innerHTML += "<h4>Bylaw " + BYLAW_NAMES[bylawNumber] + "<br>Infraction Sections for all Tickets Issued on " + escapeHtml(assembledResults.streetResults[_currentSelectedStreet].fullName);
 
         var colorIndex = 0;
         for (currentText in infractionText)
         {
-            div.innerHTML += '<i style="background: ' + SECTION_BORDER_COLORS[ colorIndex % SECTION_COLORS.length ] + '"></i><span>' + currentText + ": " + infractionText[currentText] + '</span><br>';	 // Wrap the index for the section colors
+            div.innerHTML += '<i style="background: ' + SECTION_BORDER_COLORS[ colorIndex % SECTION_COLORS.length ] + '"></i><span>' + escapeHtml(currentText) + ": " + escapeHtml(infractionText[currentText]) + '</span><br>';	 // Wrap the index for the section colors
             
             colorIndex++;
         }
@@ -934,7 +931,7 @@ function DrawNumericMarkers()
                 newMarker['block'] 			= currentBlock;
                 newMarker['popupID'] 			= currentBlock + currentStreet + "PopupID";
 
-                newMarker.bindTooltip(currentBlock + " " + assembledResults.streetResults[currentStreet].fullName, TOOLTIP_OPTIONS);
+                newMarker.bindTooltip(currentBlock + " " + escapeHtml(assembledResults.streetResults[currentStreet].fullName), TOOLTIP_OPTIONS);
                 
 
                 const popupHTML = '<div class="popupCanvasDiv"><canvas id="popupCanvas"></canvas></div>';
@@ -1018,7 +1015,7 @@ function DrawStreetsByBylawColor()
 
                     lineSegment.bindPopup(popupHTML, POPUP_OPTIONS);
 
-                    lineSegment.bindTooltip(currentBlock + " " + assembledResults.streetResults[currentStreet].fullName, TOOLTIP_OPTIONS);
+                    lineSegment.bindTooltip(currentBlock + " " + escapeHtml(assembledResults.streetResults[currentStreet].fullName), TOOLTIP_OPTIONS);
 
                     polylines.push( lineSegment );
                 }
@@ -1030,7 +1027,7 @@ function DrawStreetsByBylawColor()
                     // We don't need to bind interactions for "empty" streets
                     lineSegment = L.polyline(assembledResults.streetResults[currentStreet].block[currentBlock].latLngs[currentSegment], {color: BYLAW_COLORS[0]});
 
-                    lineSegment.bindTooltip(currentBlock + " " + assembledResults.streetResults[currentStreet].fullName, TOOLTIP_OPTIONS);
+                    lineSegment.bindTooltip(currentBlock + " " + escapeHtml(assembledResults.streetResults[currentStreet].fullName), TOOLTIP_OPTIONS);
 
                     polylines.push( lineSegment );
                 }

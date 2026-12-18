@@ -82,3 +82,20 @@ function ComputeLatLngMidpoints(resultsDict)
         }
     }
 }
+
+// Helper function: Escapes HTML-significant characters in a string, for safe
+// interpolation into innerHTML / popup / tooltip markup. Applied to all strings
+// that originate from external data (city open-data API responses).
+function escapeHtml(unsafe)
+{
+    if (unsafe === null || unsafe === undefined)
+    {
+        return "";
+    }
+    return String(unsafe)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+}

@@ -19,9 +19,6 @@
 	<!-- Leaflet setup: -->
 	<link rel="stylesheet" href="leaflet/leaflet.css" />
 	<script src="leaflet/leaflet.js"></script>
-
-	<!-- Note: This needs to be included AFTER Leaflet's CSS -->
-	<script src="https://unpkg.com/leaflet@1.5.1/dist/leaflet.js" integrity="sha512-GffPMF3RvMeYyc1LWMHtK8EbPv0iNZ8/oTtHPx9/cc2ILxQ+u905qIwdpULaqDkyBKgOaB57QTMg7ztg8Jm2Og==" crossorigin=""></script>
 	
 	<!-- Leaflet sidebar v2 setup: -->
 	<link href="https://maxcdn.bootstrapcdn.com/font-awesome/4.1.0/css/font-awesome.min.css" rel="stylesheet">
@@ -42,8 +39,8 @@
 	<script src="spin/dist/spin.min.js" charset="utf-8"></script>
 	<script src="spin/leaflet.spin.min.js" charset="utf-8"></script>
 
-	<!-- Chart.js -->
-	<script src="https://cdn.jsdelivr.net/npm/chart.js"></script> 
+	<!-- Chart.js (vendored v2.9.4, non-bundle build; moment is loaded above) -->
+	<script src="chartjs/Chart.min.js"></script>
 
 
 
