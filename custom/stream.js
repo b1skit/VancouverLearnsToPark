@@ -16,11 +16,15 @@ const STREAM_RETRY_DELAY_MS 			= 3000;
 const STREAM_REDRAW_DEBOUNCE_MS 		= 350;
 const STREAM_SLIDER_DEBOUNCE_MS 		= 400;
 const STREAM_MOVEEND_DEBOUNCE_MS 		= 350;
+const MAX_STREETS_PER_VIEW 			= 120;	// Missing streets queued per view (nearest-to-center first); guards mobile data volume
+const STREAM_MAX_TICKETS 			= 600000;	// Soft memory ceiling: evict least-recently-seen off-screen streets above this
+const STREAM_EVICT_TO 				= 400000;
+const STREAM_FAIL_RETRY_MS 			= 15000;	// Global cooldown before failed chunks are retried
 
 var _stream = 
 {
-	viewGen 				: 0,				// Incremented on every refresh; stale work aborts itself
-	chunkGenKeys 				: {},			// "street|year" -> viewGen that already appended it
+	viewGen 				: 0,				// Incremented on year-range change; stale work aborts itself
+	chunkGenKeys 				: {},			// (legacy) kept for compatibility
 	pendingAppends 				: [],
 	inFlight 				: {},			// "ds|street|year" -> true (dedupe within a generation)
 	pendingJobs 				: [],
@@ -37,6 +41,19 @@ var _stream =
 	idb 						: null,
 	hintControl 					: null,
 	firstStreamDone 					: false,
+
+	// Additive streaming state:
+	doneStreetYears 				: {},		// "STREET|year" -> true once tickets are in dict/cache (persists across pans)
+	visibleStreets 				: null,	// { street: true } for the current viewport (scopes the header chart)
+	streetLastSeen 				: {},		// street -> timestamp in view (LRU eviction)
+	streetCenter 				: {},		// street -> [lat,lng] centroid (center-first ordering)
+	totalAppended 				: 0,		// rough live ticket count (memory ceiling)
+	lastRange 					: null,	// [lo,hi] of the last applied year range
+	retryDelay 					: 3000,	// exponential backoff for portal-unreachable retries
+	retryTimer 					: null,
+	failedJobs 					: [],		// jobs that failed twice; retried on global cooldown
+	failRetryTimer 					: null,
+	runningMonthFetches 				: 0,		// month-subdivision concurrency (max 4)
 };
 
 // Fallback dataset map if the catalog API is unreachable (kept in sync with the portal as of Dec 2026)
@@ -258,12 +275,41 @@ async function StreamEnsureYear(streets, year, gen, signal)
 		}
 		else if (month == null && batchStreets.length == 1)
 		{
-			var allRecords = [];
+			// Month subdivisions run 4-at-a-time: a sequential 12-month loop cost ~15 s for one busy street-year
+			var monthPromises = [];
 			for (var m = 1; m <= 12; m++)
 			{
-				var monthResult = await fetchComplete(batchStreets, m, depth + 1);
-				if (!monthResult) { return null; }
-				allRecords = allRecords.concat(monthResult.records);
+				(function(mo) 
+				{
+					var p = (async function() 
+					{
+						while (_stream.runningMonthFetches >= 4) 
+						{ 
+							await new Promise(function(r) { setTimeout(r, 120); }); 
+						}
+						_stream.runningMonthFetches++;
+						try 
+						{
+							var mr = await fetchComplete(batchStreets, mo, depth + 1);
+							// Render each month as it lands (dedup makes the final full append idempotent):
+							if (mr && mr.records.length > 0 && gen == _stream.viewGen)
+							{
+								_stream.pendingAppends.push({ records: mr.records });
+								StreamFlushPendingAppends(gen);
+							}
+							return mr;
+						}
+						finally { _stream.runningMonthFetches--; }
+					})();
+					monthPromises.push(p);
+				})(m);
+			}
+			var monthResults = await Promise.all(monthPromises);
+			var allRecords = [];
+			for (var mi = 0; mi < monthResults.length; mi++)
+			{
+				if (!monthResults[mi]) { return null; }
+				allRecords = allRecords.concat(monthResults[mi].records);
 			}
 			return { records: allRecords, nhits: allRecords.length, _complete: true };
 		}
@@ -283,6 +329,8 @@ async function StreamEnsureYear(streets, year, gen, signal)
 		var streetRecords = perStreet[streets[s]] || [];	// Absent streets genuinely have no tickets in the (complete) result
 		IDBPut("chunks", cacheKey, streetRecords);
 		_stream.pendingAppends.push({ records: streetRecords });
+		_stream.totalAppended += streetRecords.length;
+		if (gen == _stream.viewGen) { _stream.doneStreetYears[streets[s] + "|" + year] = true; }
 	}
 }
 
@@ -333,133 +381,346 @@ function StreamShowHint(text)
 }
 
 
-async function StreamRefreshView(forceRefresh)
+async function StreamRefreshView(rangeChanged)
 {
 	var gen = _stream.viewGen;
 
+	if (_stream.retryTimer) { clearTimeout(_stream.retryTimer); _stream.retryTimer = null; }
+
 	if (theMap.getZoom() < MIN_LOAD_ZOOM)
 	{
-		_stream.viewGen++;	// Invalidate in-flight work
 		StreamShowHint("<b>Zoom in to stream parking-ticket data</b><br>Every year, every street &mdash; loads live as you pan");
 		StreamUpdateStatus("");
-		_dateHasChanged = true;
-		InitializeResultsDict();
-		ComputeAssembledResultsStats();
-		DrawAllLayers();
-		_stream.lastProcessedBounds = null;
-		_stream.lastProcessedZoom = null;
+		theMap.spin(StreamQueueBusy());	// Already-loaded streets stay visible; the spinner reflects the queue, not the gate
 		return;
 	}
 	StreamShowHint("");
 
-	// Skip redundant rebuilds: small pans (popup autoPan, bounce) inside an already-loaded padded area need no work.
-	// The slider passes forceRefresh because the year set changed while bounds stayed the same.
-	if (!forceRefresh && _stream.lastProcessedBounds && _stream.lastProcessedZoom == theMap.getZoom() &&
-		_stream.lastProcessedBounds.contains(theMap.getBounds()))
-	{
-		return;
-	}
-
 	// Never rebuild while a popup is open (it would yank the popup shut mid-read; popup autoPan moves the map,
 	// which can itself trip this refresh). Queue the refresh for when the popup closes instead.
-	if (!forceRefresh && document.querySelector('.leaflet-popup-content'))
+	if (!rangeChanged && document.querySelector('.leaflet-popup-content'))
 	{
 		_stream.pendingRefreshWhilePopup = true;
 		return;
 	}
 
-	gen = ++_stream.viewGen;	// We're doing a real rebuild: invalidate prior in-flight work
-
-	theMap.spin(true);
-
-	// 1) Streets in view (session-cached by quantized bounds):
-	var bounds = theMap.getBounds();
-	var boundsKey = theMap.getZoom() + "|" +
-		bounds.getSouth().toFixed(4) + "|" + bounds.getWest().toFixed(4) + "|" +
-		bounds.getNorth().toFixed(4) + "|" + bounds.getEast().toFixed(4);
-
-	// Reset results for the new view (geometry + stats):
-	_dateHasChanged = true;
-	InitializeResultsDict();
-	_stream.chunkGenKeys = {};
-	_stream.pendingAppends = [];
-	_stream.doneJobsThisView = 0;
-	_stream.totalJobsThisView = 0;
-
-	var streetNames;
-	if (_stream.streetsCacheByKey[boundsKey])
+	// Nothing new can possibly load: viewport sits inside the footprint we already processed.
+	if (!rangeChanged && _stream.lastProcessedBounds && _stream.lastProcessedZoom == theMap.getZoom() &&
+		_stream.lastProcessedBounds.contains(theMap.getBounds()))
 	{
-		streetNames = _stream.streetsCacheByKey[boundsKey];
-		var cachedGeometry = await IDBGet("streets", boundsKey);
-		if (cachedGeometry) { AssembleStreetGeometry(cachedGeometry); }
-	}
-	else
-	{
-		var streetCenters = await GetStreetLatLngs("", GetBoundsAsSearchString());
-		if (gen != _stream.viewGen) { return; }	// Superseded by a newer pan/zoom
-		AssembleStreetGeometry(streetCenters);
-		streetNames = _stream.lastStreetNames || [];
-		_stream.streetsCacheByKey[boundsKey] = streetNames;
-		IDBPut("streets", boundsKey, streetCenters);
-	}
-
-	DrawAllLayers();	// Geometry immediately (white streets), tickets stream in on top
-
-	// Remember the loaded footprint (padded) so small pans don't trigger redundant rebuilds:
-	_stream.lastProcessedBounds = bounds.pad(0.2);
-	_stream.lastProcessedZoom = theMap.getZoom();
-
-	if (streetNames.length == 0)
-	{
-		theMap.spin(false);
 		return;
 	}
 
-	// 2) Build the chunk job list: every year in the slider range, grouped street batches:
-	var yearLow = StreamSliderLow(), yearHigh = StreamSliderHigh();
-	_stream.totalJobsThisView = 0;
+	// Additive: data for streets already loaded stays on the map; this refresh only computes what's MISSING for the view.
+	// (A year-range change is the only event that removes tickets, by pruning the out-of-range years.)
 
-	var allJobs = [];
-	for (var year = yearLow; year <= yearHigh; year++)
+	if (!assembledResults || !assembledResults.streetResults)
 	{
-		var missingStreets = [];
-		var dsID = DatasetIDForYear(year);
-		for (var s = 0; s < streetNames.length; s++)
+		_dateHasChanged = true;
+		InitializeResultsDict();
+	}
+
+	theMap.spin(true);
+
+	try
+	{
+		// 1) Streets in view (session + IDB cached geometry, merged into the results dict additively):
+		var bounds = theMap.getBounds();
+		var boundsKey = theMap.getZoom() + "|" +
+			bounds.getSouth().toFixed(4) + "|" + bounds.getWest().toFixed(4) + "|" +
+			bounds.getNorth().toFixed(4) + "|" + bounds.getEast().toFixed(4);
+
+		var streetNames;
+		if (_stream.streetsCacheByKey[boundsKey])
 		{
-			var cacheKey = dsID + "|" + streetNames[s] + "|" + year;
-			var cached = await IDBGet("chunks", cacheKey);
-			if (cached === undefined)
+			streetNames = _stream.streetsCacheByKey[boundsKey];
+			var cachedGeometry = await IDBGet("streets", boundsKey);
+			if (cachedGeometry) { AssembleStreetGeometry(cachedGeometry); }
+		}
+		else
+		{
+			var streetCenters = await GetStreetLatLngs("", GetBoundsAsSearchString());
+			AssembleStreetGeometry(streetCenters);
+			streetNames = _stream.lastStreetNames || [];
+			_stream.streetsCacheByKey[boundsKey] = streetNames;
+			IDBPut("streets", boundsKey, streetCenters);
+		}
+
+		// Visibility bookkeeping for the header chart scope + LRU eviction:
+		var now = Date.now();
+		_stream.visibleStreets = {};
+		for (var v = 0; v < streetNames.length; v++)
+		{
+			_stream.visibleStreets[streetNames[v]] = true;
+			_stream.streetLastSeen[streetNames[v]] = now;
+		}
+
+		// 2) Year range change: prune tickets outside the range (in-range pins persist), invalidate stale work:
+		var yearLow = StreamSliderLow(), yearHigh = StreamSliderHigh();
+		if (!_stream.lastRange || _stream.lastRange[0] != yearLow || _stream.lastRange[1] != yearHigh)
+		{
+			gen = ++_stream.viewGen;
+			_stream.pendingJobs = [];
+			_stream.failedJobs = [];
+			StreamPruneYears(yearLow, yearHigh);
+			_stream.lastRange = [yearLow, yearHigh];
+		}
+
+		// 3) One batched IndexedDB probe for every (street, year) missing from the dict:
+		var missingProbes = [];
+		for (var year = yearLow; year <= yearHigh; year++)
+		{
+			var dsID = DatasetIDForYear(year);
+			for (var s = 0; s < streetNames.length; s++)
 			{
-				missingStreets.push(streetNames[s]);
+				var streetYearKey = streetNames[s] + "|" + year;
+				if (_stream.doneStreetYears[streetYearKey]) { continue; }
+				missingProbes.push({ idbKey: dsID + "|" + streetYearKey, streetYearKey: streetYearKey, street: streetNames[s], year: year });
+			}
+		}
+
+		var found = missingProbes.length > 0 ? await IDBGetMany("chunks", missingProbes.map(function(m) { return m.idbKey; })) : {};
+
+		var missingYearsByStreet = {};
+		var warmFromCache = 0;
+		for (var p = 0; p < missingProbes.length; p++)
+		{
+			var probe = missingProbes[p];
+			var cached = found[probe.idbKey];
+			if (cached !== undefined)
+			{
+				_stream.doneStreetYears[probe.streetYearKey] = true;
+				_stream.pendingAppends.push({ records: cached });
+				_stream.totalAppended += cached.length;
+				warmFromCache++;
 			}
 			else
 			{
-				_stream.chunkGenKeys[streetNames[s] + "|" + year] = gen;
-				_stream.pendingAppends.push({ records: cached });
+				if (!missingYearsByStreet[probe.street]) { missingYearsByStreet[probe.street] = []; }
+				missingYearsByStreet[probe.street].push(probe.year);
 			}
 		}
 
-		for (var b = 0; b < missingStreets.length; b += STREAM_BATCH_STREETS)
+		// 4) Queue nearest-to-center streets first; cap per view (tall phone viewports otherwise pull ~100 MB):
+		var missingNames = Object.keys(missingYearsByStreet);
+		missingNames.sort(function(a, b) { return StreamCenterDist(a) - StreamCenterDist(b); });
+		var omittedStreets = 0;
+		if (missingNames.length > MAX_STREETS_PER_VIEW)
 		{
-			allJobs.push({ streets: missingStreets.slice(b, b + STREAM_BATCH_STREETS), year: year });
+			omittedStreets = missingNames.length - MAX_STREETS_PER_VIEW;
+			missingNames = missingNames.slice(0, MAX_STREETS_PER_VIEW);
 		}
+		_stream.omittedNote = omittedStreets > 0 ? (omittedStreets + " farther streets not loaded \u2014 zoom in for detail") : "";
+
+		var allJobs = [];
+		for (var year2 = yearLow; year2 <= yearHigh; year2++)
+		{
+			var yearStreets = [];
+			for (var n = 0; n < missingNames.length; n++)
+			{
+				if (missingYearsByStreet[missingNames[n]].indexOf(year2) != -1) { yearStreets.push(missingNames[n]); }
+			}
+			for (var b = 0; b < yearStreets.length; b += STREAM_BATCH_STREETS)
+			{
+				allJobs.push({ streets: yearStreets.slice(b, b + STREAM_BATCH_STREETS), year: year2 });
+			}
+		}
+
+		// Drop queued work for streets that panned far away since it was queued (completed work in flight still counts):
+		var keepBounds = bounds.pad(1.0);
+		_stream.pendingJobs = _stream.pendingJobs.filter(function(entry)
+		{
+			for (var q = 0; q < entry.job.streets.length; q++)
+			{
+				var c = StreamStreetCenter(entry.job.streets[q]);
+				if (c && keepBounds.contains(L.latLng(c[0], c[1]))) { return true; }
+			}
+			return false;
+		});
+
+		_stream.totalJobsThisView = allJobs.length;
+		_stream.doneJobsThisView = 0;
+
+		// Cached streets render before any network work:
+		StreamFlushPendingAppends(gen);
+
+		_stream.lastProcessedBounds = bounds.pad(0.2);
+		_stream.lastProcessedZoom = theMap.getZoom();
+		_stream.retryDelay = 3000;
+
+		if (allJobs.length == 0)
+		{
+			var idleParts = [];
+			if (warmFromCache > 0 || _stream.firstStreamDone) { idleParts.push("All data cached \u2014 instant"); }
+			if (omittedStreets > 0) { idleParts.push(omittedStreets + " farther streets not loaded \u2014 zoom in for detail"); }
+			StreamUpdateStatus(idleParts.join(" \u00b7 "));
+			theMap.spin(StreamQueueBusy());
+		}
+		else
+		{
+			var parts = ["Loading " + allJobs.length + " data chunks"];
+			if (omittedStreets > 0) { parts.push(omittedStreets + " farther streets not loaded \u2014 zoom in for detail"); }
+			StreamUpdateStatus(parts.join(" \u00b7 "));
+
+			for (var j = 0; j < allJobs.length; j++)
+			{
+				_stream.pendingJobs.push({ gen: gen, job: allJobs[j] });
+			}
+			StreamPumpJobQueue();
+		}
+
+		_stream.firstStreamDone = true;
+		StreamEvictIfNeeded();
 	}
-
-	_stream.totalJobsThisView = allJobs.length;
-	StreamUpdateStatus(_stream.totalJobsThisView == 0 ? "All data cached — instant" : "Loading " + _stream.totalJobsThisView + " data chunks...");
-
-	// Flush cached data first so the map fills instantly on revisits:
-	StreamFlushPendingAppends(gen);
-
-	// 3) Run missing-chunk jobs with bounded parallelism:
-	for (var j = 0; j < allJobs.length; j++)
+	catch (err)
 	{
-		_stream.pendingJobs.push({ gen: gen, job: allJobs[j] });
+		// The portal is unreachable (network, WAF, gateway hiccup): honest message + exponential auto-retry.
+		// Previously this rejection escaped silently and the spinner spun forever with nothing on the map.
+		console.warn("stream.js: view refresh failed", String(err).slice(0, 140));
+		theMap.spin(false);
+		var secs = Math.round(_stream.retryDelay / 1000);
+		StreamUpdateStatus("\u26A0 Can\u2019t reach the city portal \u2014 retrying in " + secs + "s");
+		var delay = _stream.retryDelay;
+		_stream.retryDelay = Math.min(_stream.retryDelay * 2, 60000);
+		_stream.retryTimer = setTimeout(function() { _stream.retryTimer = null; StreamRefreshView(false); }, delay);
 	}
-	StreamPumpJobQueue();
 }
 
 
+// ---------- Additive-streaming helpers ----------
+
+function StreamQueueBusy()
+{
+	return _stream.runningCount > 0 || _stream.pendingJobs.length > 0 ||
+		_stream.retryTimer != null || _stream.failRetryTimer != null || _stream.failedJobs.length > 0;
+}
+
+function IDBGetMany(store, keys)
+{
+	return new Promise(function(resolve)
+	{
+		if (!_stream.idb || keys.length == 0) { resolve({}); return; }
+		var out = {};
+		try
+		{
+			var tx = _stream.idb.transaction(store, "readonly");
+			var pending = keys.length;
+			for (var i = 0; i < keys.length; i++)
+			{
+				(function(key) 
+				{
+					var req = tx.objectStore(store).get(key);
+					req.onsuccess = function() { if (req.result !== undefined) { out[key] = req.result; } if (--pending == 0) { resolve(out); } };
+					req.onerror = function() { if (--pending == 0) { resolve(out); } };
+				})(keys[i]);
+			}
+			tx.onabort = function() { resolve(out); };
+		}
+		catch (err) { resolve({}); }
+	});
+}
+
+function StreamStreetCenter(street)
+{
+	if (_stream.streetCenter[street]) { return _stream.streetCenter[street]; }
+	var sr = assembledResults.streetResults[street];
+	if (!sr) { return null; }
+	var latSum = 0, lngSum = 0, n = 0;
+	for (var block in sr.block)
+	{
+		var pts = sr.block[block].latLngs || [];
+		for (var p = 0; p < pts.length; p++) { latSum += pts[p][0] || pts[p].lat; lngSum += pts[p][1] || pts[p].lng; n++; }
+		if (n > 40) { break; }	// Centroid of the first few blocks is close enough for ordering
+	}
+	if (n == 0) { return null; }
+	_stream.streetCenter[street] = [latSum / n, lngSum / n];
+	return _stream.streetCenter[street];
+}
+
+function StreamCenterDist(street)
+{
+	var c = StreamStreetCenter(street);
+	if (!c) { return Number.MAX_VALUE; }
+	var mid = theMap.getBounds().getCenter();
+	var dLat = c[0] - mid.lat, dLng = (c[1] - mid.lng) * Math.cos(mid.lat * Math.PI / 180);
+	return dLat * dLat + dLng * dLng;
+}
+
+// Remove tickets outside [lo, hi] after a year-range change; in-range tickets and geometry stay put.
+function StreamPruneYears(lo, hi)
+{
+	var removed = 0;
+	for (var street in assembledResults.streetResults)
+	{
+		var blocks = assembledResults.streetResults[street].block;
+		for (var block in blocks)
+		{
+			var inf = blocks[block].infractions;
+			if (!inf || inf.length == 0) { continue; }
+			var keep = [];
+			for (var i = 0; i < inf.length; i++)
+			{
+				var y = Number(inf[i].year);
+				if (y >= lo && y <= hi) { keep.push(inf[i]); }
+			}
+			if (keep.length != inf.length)
+			{
+				removed += inf.length - keep.length;
+				blocks[block].infractions = keep;
+				blocks[block]._idSet = {};
+				for (var k = 0; k < keep.length; k++) { blocks[block]._idSet[keep[k].id] = true; }
+			}
+		}
+	}
+	for (var key in _stream.doneStreetYears)
+	{
+		var pipe = key.lastIndexOf("|");
+		var year = Number(key.slice(pipe + 1));
+		if (year < lo || year > hi) { delete _stream.doneStreetYears[key]; }
+	}
+	_stream.totalAppended = Math.max(0, _stream.totalAppended - removed);
+}
+
+// Soft memory ceiling: off-screen streets whose tickets we haven't looked at longest lose their ticket arrays.
+// Geometry stays (white streets), IndexedDB keeps the data, and a revisit reloads it instantly.
+function StreamEvictIfNeeded()
+{
+	if (_stream.totalAppended <= STREAM_MAX_TICKETS) { return; }
+
+	var candidates = [];
+	for (var street in assembledResults.streetResults)
+	{
+		if (_stream.visibleStreets && _stream.visibleStreets[street]) { continue; }
+		candidates.push({ street: street, seen: _stream.streetLastSeen[street] || 0, count: StreamStreetTicketCount(street) });
+	}
+	candidates.sort(function(a, b) { return a.seen - b.seen; });
+
+	var evicted = false;
+	for (var c = 0; c < candidates.length && _stream.totalAppended > STREAM_EVICT_TO; c++)
+	{
+		delete assembledResults.streetResults[candidates[c].street];
+		_stream.totalAppended -= candidates[c].count;
+		evicted = true;
+	}
+	if (evicted)
+	{
+		for (var key in _stream.doneStreetYears)
+		{
+			var name = key.slice(0, key.lastIndexOf("|"));
+			if (!assembledResults.streetResults[name]) { delete _stream.doneStreetYears[key]; }
+		}
+		StreamScheduleRedraw();
+	}
+}
+
+function StreamStreetTicketCount(street)
+{
+	var total = 0;
+	var blocks = assembledResults.streetResults[street] ? assembledResults.streetResults[street].block : null;
+	if (!blocks) { return 0; }
+	for (var block in blocks) { total += blocks[block].infractions ? blocks[block].infractions.length : 0; }
+	return total;
+}
 function StreamFlushPendingAppends(gen)
 {
 	if (!_stream.pendingAppends || _stream.pendingAppends.length == 0) { return; }
@@ -515,7 +776,7 @@ function StreamPumpJobQueue()
 						else
 						{
 							console.warn("stream.js: chunk permanently failed after retry", entry.job, String(err).slice(0,120));
-							StreamUpdateStatus("Some data could not load \u2014 the city portal may be busy. Pan again to retry.");
+							_stream.failedJobs.push({ gen: entry.gen, job: entry.job });
 						}
 					}
 				}
@@ -525,23 +786,58 @@ function StreamPumpJobQueue()
 				{
 					_stream.doneJobsThisView++;
 					StreamFlushPendingAppends(entry.gen);
-					StreamUpdateStatus("Loading " + Math.min(_stream.doneJobsThisView + 1, _stream.totalJobsThisView) + "/" + _stream.totalJobsThisView + " data chunks...");
-
 					if (_stream.doneJobsThisView >= _stream.totalJobsThisView)
 					{
-						StreamUpdateStatus("");
-						theMap.spin(false);
+						StreamUpdateStatus(_stream.omittedNote || "");
+					}
+					else
+					{
+						StreamUpdateStatus("Loading " + Math.min(_stream.doneJobsThisView + 1, _stream.totalJobsThisView) + "/" + _stream.totalJobsThisView + " data chunks" + (_stream.omittedNote ? " \u00b7 " + _stream.omittedNote : "") + "...");
 					}
 				}
 				StreamPumpJobQueue();
+				StreamOnQueueDrained();
 			}, launchDelay);
 		})(entry, launchDelay);
 	}
 
-	if (_stream.runningCount == 0 && _stream.pendingJobs.length == 0 && _stream.totalJobsThisView == 0)
+	StreamOnQueueDrained();
+}
+
+
+// Spinner reflects the queue, not a single view: it goes off only when nothing is in flight, queued, or waiting
+// on a backoff retry; failed chunks get one global-cooldown retry pass before it goes off.
+function StreamOnQueueDrained()
+{
+	if (_stream.runningCount > 0 || _stream.pendingJobs.length > 0) { return; }
+
+	if (_stream.failRetryTimer) { theMap.spin(true); return; }
+
+	if (_stream.failedJobs.length > 0)
 	{
-		theMap.spin(false);
+		var retryList = _stream.failedJobs;
+		_stream.failedJobs = [];
+		StreamUpdateStatus("\u26A0 " + retryList.length + " data chunks failed \u2014 retrying in " + (STREAM_FAIL_RETRY_MS / 1000) + "s");
+		_stream.failRetryTimer = setTimeout(function()
+		{
+			_stream.failRetryTimer = null;
+			for (var r = 0; r < retryList.length; r++)
+			{
+				if (retryList[r].gen == _stream.viewGen)
+				{
+					retryList[r].retried = false;
+					_stream.pendingJobs.push(retryList[r]);
+					}
+				}
+			StreamPumpJobQueue();
+		}, STREAM_FAIL_RETRY_MS);
+		theMap.spin(true);
+		return;
 	}
+
+	if (_stream.retryTimer) { return; }	// unreachable-portal backoff owns the spinner and its own message
+
+	theMap.spin(false);
 }
 
 
