@@ -360,6 +360,14 @@ async function StreamRefreshView(forceRefresh)
 		return;
 	}
 
+	// Never rebuild while a popup is open (it would yank the popup shut mid-read; popup autoPan moves the map,
+	// which can itself trip this refresh). Queue the refresh for when the popup closes instead.
+	if (!forceRefresh && document.querySelector('.leaflet-popup-content'))
+	{
+		_stream.pendingRefreshWhilePopup = true;
+		return;
+	}
+
 	gen = ++_stream.viewGen;	// We're doing a real rebuild: invalidate prior in-flight work
 
 	theMap.spin(true);
@@ -638,6 +646,20 @@ function StreamBindMapEvents()
 	{
 		clearTimeout(_stream.moveendTimer);
 		_stream.moveendTimer = setTimeout(function() { StreamRefreshView(); }, STREAM_MOVEEND_DEBOUNCE_MS);
+	});
+
+	// A refresh deferred because a popup was open runs as soon as it closes:
+	theMap.on("popupclose", function() 
+	{
+		if (_stream.pendingRefreshWhilePopup)
+		{
+			_stream.pendingRefreshWhilePopup = false;
+			setTimeout(function() 
+			{
+				// If another popup opened in the meantime, stay deferred (the new popupclose will fire)
+				if (!_stream.pendingRefreshWhilePopup) { StreamRefreshView(); }
+			}, 50);
+		}
 	});
 }
 
