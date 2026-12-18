@@ -79,7 +79,9 @@
 					<form action="">
 						<input type="radio" name="targetDB" value = "2011-2013" onchange="HandleParkingTicketRadioToggle(0)">Parking tickets 2011-2013<br>
 						<input type="radio" name="targetDB" value = "2014-2016" onchange="HandleParkingTicketRadioToggle(1)">Parking tickets 2014-2016<br>
-						<input type="radio" name="targetDB" value = "2017-2019" onchange="HandleParkingTicketRadioToggle(2)" checked="checked">Parking tickets 2017-2019<br>
+						<input type="radio" name="targetDB" value = "2017-2019" onchange="HandleParkingTicketRadioToggle(2)">Parking tickets 2017-2019<br>
+						<input type="radio" name="targetDB" value = "2020-2025" onchange="HandleParkingTicketRadioToggle(3)" checked="checked">Parking tickets 2020-2025<br>
+						<input type="radio" name="targetDB" value = "2026+" onchange="HandleParkingTicketRadioToggle(4)">Parking tickets 2026<br>
 					</form>
 
 					<hr>
@@ -149,6 +151,10 @@
 					<p class="checkbox_and_label"></p>
 						<input type="checkbox" id="9978Checkbox" onclick="DrawAllLayers()" checked="checked">
 						<label class="uiCheckbox">9978 - Granville Mall Bylaw</label>
+
+					<p class="checkbox_and_label"></p>
+						<input type="checkbox" id="13323Checkbox" onclick="DrawAllLayers()" checked="checked">
+						<label class="uiCheckbox">13323 - City Wharf Bylaw</label>
 
 					
 					<!-- Ticket status configuration-->

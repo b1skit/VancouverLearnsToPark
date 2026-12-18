@@ -53,6 +53,7 @@ const BYLAW_RGB_STRINGS =	// Helper: RGB portions of bylaw colors. Used to const
     2952	: "55, 126, 184",	// Parking Meter bylaw
     9344	: "77, 175, 74",	// Motor vehicle noise and emission abatement law
     9978	: "228, 26, 28",	// Granville Mall by-law
+    13323	: "255, 127, 14",	// City Wharf by-law
     0 		: "255, 255, 255"	// Zero infractions
 }; // Credit: Colors based on http://colorbrewer2.org/
 
@@ -62,6 +63,7 @@ const BYLAW_COLORS =
     2952	: "rgba(" + BYLAW_RGB_STRINGS[2952] + ", 1)",	// Parking Meter bylaw
     9344	: "rgba(" + BYLAW_RGB_STRINGS[9344] + ", 1)",	// Motor vehicle noise and emission abatement law
     9978	: "rgba(" + BYLAW_RGB_STRINGS[9978] + ", 1)",	// Granville Mall by-law
+    13323	: "rgba(" + BYLAW_RGB_STRINGS[13323] + ", 1)",	// City Wharf by-law
     0 		: "rgba(" + BYLAW_RGB_STRINGS[0] + ", 0)",		// Zero infractions
 };
 
@@ -72,6 +74,7 @@ const BYLAW_TRANSLUCENT_COLORS =
     2952	: "rgba(" + BYLAW_RGB_STRINGS[2952] + ", " + TRANSLUCENT_AMT + ")",	// Parking Meter bylaw
     9344	: "rgba(" + BYLAW_RGB_STRINGS[9344] + ", " + TRANSLUCENT_AMT + ")",	// Motor vehicle noise and emission abatement law
     9978	: "rgba(" + BYLAW_RGB_STRINGS[9978] + ", " + TRANSLUCENT_AMT + ")",	// Granville Mall by-law
+    13323	: "rgba(" + BYLAW_RGB_STRINGS[13323] + ", " + TRANSLUCENT_AMT + ")",	// City Wharf by-law
     0 		: "rgba(" + BYLAW_RGB_STRINGS[0] + ", " + TRANSLUCENT_AMT + ")",	// Zero infractions
 };
 
@@ -81,7 +84,10 @@ const BYLAW_NAMES =
     2952 : "2952 - Parking Meter Bylaw",
     9344 : "9344 - Motor Vehicle Noise & Emission Abatement Bylaw",
     9978 : "9978 - Granville Mall Bylaw",
+    13323 : "13323 - City Wharf Bylaw",
 };
+
+const ALL_BYLAWS = [ 2849, 2952, 9344, 9978, 13323 ];	// Every bylaw the UI knows how to render
 
 const SECTION_RGB_STRINGS =
 [
@@ -233,7 +239,7 @@ function addUser() {
 
 // Setup the date picker:
 var _dateHasChanged = true;
-HandleParkingTicketRadioToggle(2); // Call the handler, and pass index 2 to configure the UI for the 2017-2019 DB
+HandleParkingTicketRadioToggle(3); // Call the handler, and pass index 3 to configure the UI for the 2020-2025 DB
 
 
 // Set up input box listener for "enter" key
@@ -263,7 +269,9 @@ const parkingTicketDBURLs 	=
 [
     "https://opendata.vancouver.ca/api/records/1.0/search/?dataset=parking-tickets-2010-2013", 
     "https://opendata.vancouver.ca/api/records/1.0/search/?dataset=parking-tickets-2014-2016", 
-    "https://opendata.vancouver.ca/api/records/1.0/search/?dataset=parking-tickets-2017-2019",
+    "https://opendata.vancouver.ca/api/records/1.0/search/?dataset=parking-tickets-2017-2019", 
+    "https://opendata.vancouver.ca/api/records/1.0/search/?dataset=parking-tickets-2020-2025", 
+    "https://opendata.vancouver.ca/api/records/1.0/search/?dataset=parking-tickets",
 ];
 
 const MAX_SEARCH_ROWS = 10000;	// 10,000 is the OpenData portal DB's hard max. Results are randomly dropped if there are more than this value
@@ -304,10 +312,11 @@ function AddBylawLegend()
     {
         var div = L.DomUtil.create("div", "legend");
         div.innerHTML += "<h4>Most Commonly Cited Bylaw:</h4>";
-        div.innerHTML += '<i style="background: ' + BYLAW_COLORS[2849] + '"></i><span>' + BYLAW_NAMES[2849] + ' </span><br>';
-        div.innerHTML += '<i style="background: ' + BYLAW_COLORS[2952] + '"></i><span>' + BYLAW_NAMES[2952] + ' </span><br>';
-        div.innerHTML += '<i style="background: ' + BYLAW_COLORS[9344] + '"></i><span>' + BYLAW_NAMES[9344] + ' </span><br>';
-        div.innerHTML += '<i style="background: ' + BYLAW_COLORS[9978] + '"></i><span>' + BYLAW_NAMES[9978] + ' </span><br>';
+        for (var bylawIndex = 0; bylawIndex < ALL_BYLAWS.length; bylawIndex++)
+        {
+            var bylawNum = ALL_BYLAWS[bylawIndex];
+            div.innerHTML += '<i style="background: ' + BYLAW_COLORS[bylawNum] + '"></i><span>' + escapeHtml(BYLAW_NAMES[bylawNum]) + ' </span><br>';
+        }
         div.innerHTML += '<i style="background: ' + BYLAW_COLORS[0] + '; border-style: solid; border-color: gray; border-width: 1px;"></i><span>No recorded infractions</span><br>';
 
         return div;
@@ -386,6 +395,7 @@ function DrawAllLayers()
         2952 : document.getElementById("2952Checkbox").checked,
         9344 : document.getElementById("9344Checkbox").checked,
         9978 : document.getElementById("9978Checkbox").checked,
+        13323 : document.getElementById("13323Checkbox").checked,
     }
     
     _selectedStatus =
@@ -495,13 +505,13 @@ function InitializeStats()
 
         weekdayBylawTotals :
         {
-            0 : { 2849 : 0, 2952 : 0, 9344 : 0, 9978 : 0 },	// 0 == Sunday
-            1 : { 2849 : 0, 2952 : 0, 9344 : 0, 9978 : 0 },	// 1 == Monday
-            2 : { 2849 : 0, 2952 : 0, 9344 : 0, 9978 : 0 },
-            3 : { 2849 : 0, 2952 : 0, 9344 : 0, 9978 : 0 },
-            4 : { 2849 : 0, 2952 : 0, 9344 : 0, 9978 : 0 },
-            5 : { 2849 : 0, 2952 : 0, 9344 : 0, 9978 : 0 },
-            6 : { 2849 : 0, 2952 : 0, 9344 : 0, 9978 : 0 },	// 6 = Saturday
+            0 : { 2849 : 0, 2952 : 0, 9344 : 0, 9978 : 0, 13323 : 0 },	// 0 == Sunday
+            1 : { 2849 : 0, 2952 : 0, 9344 : 0, 9978 : 0, 13323 : 0 },	// 1 == Monday
+            2 : { 2849 : 0, 2952 : 0, 9344 : 0, 9978 : 0, 13323 : 0 },
+            3 : { 2849 : 0, 2952 : 0, 9344 : 0, 9978 : 0, 13323 : 0 },
+            4 : { 2849 : 0, 2952 : 0, 9344 : 0, 9978 : 0, 13323 : 0 },
+            5 : { 2849 : 0, 2952 : 0, 9344 : 0, 9978 : 0, 13323 : 0 },
+            6 : { 2849 : 0, 2952 : 0, 9344 : 0, 9978 : 0, 13323 : 0 },	// 6 = Saturday
         },
 
         bylawTotals : 		// Per-bylaw infraction counts. 2849 + 2952 + 9344 + 9978 == totalInfractions
@@ -509,7 +519,8 @@ function InitializeStats()
             2849 : 0,
             2952 : 0,
             9344 : 0,
-            9978 : 0
+            9978 : 0,
+            13323 : 0
         },
 
         statusTotals : 
@@ -635,6 +646,22 @@ function DrawPeriodChart()
                     borderColor		: BYLAW_COLORS[9978],
                     borderWidth		: PERIOD_CHART_BORDER_WIDTH,
                 },
+                {
+                    label			: "Bylaw 13323",
+                    data			: 
+                    [	
+                        assembledResults.stats.weekdayBylawTotals[1][13323], 
+                        assembledResults.stats.weekdayBylawTotals[2][13323],
+                        assembledResults.stats.weekdayBylawTotals[3][13323], 
+                        assembledResults.stats.weekdayBylawTotals[4][13323], 
+                        assembledResults.stats.weekdayBylawTotals[5][13323],
+                        assembledResults.stats.weekdayBylawTotals[6][13323],
+                        assembledResults.stats.weekdayBylawTotals[0][13323], 
+                    ], 
+                    backgroundColor	: BYLAW_TRANSLUCENT_COLORS[13323],
+                    borderColor		: BYLAW_COLORS[13323],
+                    borderWidth		: PERIOD_CHART_BORDER_WIDTH,
+                },
             ]
         };
 
@@ -725,6 +752,23 @@ function DrawStreetPeriodChart(street)
 
                 backgroundColor	: BYLAW_TRANSLUCENT_COLORS[9978],
                 borderColor		: BYLAW_COLORS[9978],
+                borderWidth		: PERIOD_CHART_BORDER_WIDTH,
+            },
+            {
+                label			: "Bylaw 13323",
+                data : 
+                [
+                    streetCounts[1][13323],
+                    streetCounts[2][13323],
+                    streetCounts[3][13323],
+                    streetCounts[4][13323],
+                    streetCounts[5][13323],
+                    streetCounts[6][13323],
+                    streetCounts[0][13323],
+                ],
+
+                backgroundColor	: BYLAW_TRANSLUCENT_COLORS[13323],
+                borderColor		: BYLAW_COLORS[13323],
                 borderWidth		: PERIOD_CHART_BORDER_WIDTH,
             },
         ]
@@ -909,6 +953,20 @@ function DrawNumericMarkers()
                         }								
                     break;
 
+                    case 13323:
+                        if (parseInt(currentBlock) == parseInt(largestBlock))
+                        {
+                            iconClass 			= "dot-icon-2x_13323";
+                            iconDimensions 		= [50, 82];
+                            iconAnchorOffset	= iconAnchorOffsetLarge;
+                        }
+                        else
+                        {
+                            iconClass 			= "dot-icon_13323";
+                        }
+
+                    break;
+
                     default:
                         console.log("Error: DrawNumericMarkers() received an invalid largest bylaw " + largestBylaw);
                 }
@@ -1042,7 +1100,7 @@ function DrawStreetsByBylawColor()
 
 // Configuration stuff for per-block popups:
 const BLOCK_CHART_LABEL 			= "Total infractions for "; // Start of the label string: Append block and street name
-const BLOCK_CHART_BYLAW_CATEGORIES 	= [ "Bylaw 2849", "Bylaw 2952", "Bylaw 9344", "Bylaw 9978" ];
+const BLOCK_CHART_BYLAW_CATEGORIES 			= [ "Bylaw 2849", "Bylaw 2952", "Bylaw 9344", "Bylaw 9978", "Bylaw 13323" ];
 var _blockChartOptions =
 {
     legend :
@@ -1071,7 +1129,7 @@ var _currentBlockPopup 		= null;
 function PolylineAndMarkerPopupOpenHandler(theEvent)
 {
     // Count the valid per infractions for the selected block:
-    var blockTotals = [0,0,0,0]; // 0 == 2849, 1 == 2952, 2 == 9344, 3 == 9978
+    var blockTotals = [0,0,0,0,0]; // 0 == 2849, 1 == 2952, 2 == 9344, 3 == 9978, 4 == 13323
     for (var currentInfraction = 0; currentInfraction < assembledResults.streetResults[theEvent.sourceTarget.street].block[theEvent.sourceTarget.block].infractions.length; currentInfraction++)
     {
         if (IsValidInfraction(assembledResults.streetResults[theEvent.sourceTarget.street].block[theEvent.sourceTarget.block].infractions[currentInfraction]) )
@@ -1089,6 +1147,9 @@ function PolylineAndMarkerPopupOpenHandler(theEvent)
                     break;
                 case 9978:
                     blockTotals[3]++;
+                    break;
+                case 13323:
+                    blockTotals[4]++;
                     break;
                 default:
                     console.log("Error! PolylineAndMarkerPopupOpenHandler found a block with invalid bylaw " + assembledResults.streetResults[theEvent.sourceTarget.street].block[theEvent.sourceTarget.block].infractions[currentInfraction].bylaw);
@@ -1124,11 +1185,11 @@ function PolylineAndMarkerPopupOpenHandler(theEvent)
                     data			: blockTotals,
                     backgroundColor	: 
                     [
-                        BYLAW_TRANSLUCENT_COLORS[2849], BYLAW_TRANSLUCENT_COLORS[2952], BYLAW_TRANSLUCENT_COLORS[9344], BYLAW_TRANSLUCENT_COLORS[9978]
+                        BYLAW_TRANSLUCENT_COLORS[2849], BYLAW_TRANSLUCENT_COLORS[2952], BYLAW_TRANSLUCENT_COLORS[9344], BYLAW_TRANSLUCENT_COLORS[9978], BYLAW_TRANSLUCENT_COLORS[13323]
                     ],
                     borderColor		: 
                     [
-                        BYLAW_COLORS[2849], BYLAW_COLORS[2952], BYLAW_COLORS[9344], BYLAW_COLORS[9978] 
+                        BYLAW_COLORS[2849], BYLAW_COLORS[2952], BYLAW_COLORS[9344], BYLAW_COLORS[9978], BYLAW_COLORS[13323] 
                     ],
                     borderWidth		: PERIOD_CHART_BORDER_WIDTH,
                 }
@@ -1185,7 +1246,7 @@ function BlockChartOnClick(clickEvent)
 
     // Build our data:
     var selectedBylaw;
-    switch(_currentPopupChart.getElementsAtEvent(clickEvent)[0]._index) // Get the index [0, 3] to determine what part of the graph was clicked
+    switch(_currentPopupChart.getElementsAtEvent(clickEvent)[0]._index) // Get the index [0, 4] to determine what part of the graph was clicked
     {
         case 0:	// 2849
             selectedBylaw = 2849;
@@ -1198,6 +1259,9 @@ function BlockChartOnClick(clickEvent)
         break;
         case 3:	// 9978
             selectedBylaw = 9978;
+        break;
+        case 4:	// 13323
+            selectedBylaw = 13323;
         break;
         default:
             console.log("BlockChartOnClick found an out of bounds index " + _currentPopupChart.getElementsAtEvent(clickEvent)[0]._index);
@@ -1452,13 +1516,13 @@ function GetStreetBylawWeekdaysValidInfractionCounts(street)
 {
     var validWeekdayCounts = 
     {
-        0 : { 2849 : 0, 2952 : 0, 9344 : 0, 9978 : 0 },
-        1 : { 2849 : 0, 2952 : 0, 9344 : 0, 9978 : 0 },
-        2 : { 2849 : 0, 2952 : 0, 9344 : 0, 9978 : 0 },
-        3 : { 2849 : 0, 2952 : 0, 9344 : 0, 9978 : 0 },
-        4 : { 2849 : 0, 2952 : 0, 9344 : 0, 9978 : 0 },
-        5 : { 2849 : 0, 2952 : 0, 9344 : 0, 9978 : 0 },
-        6 : { 2849 : 0, 2952 : 0, 9344 : 0, 9978 : 0 },
+        0 : { 2849 : 0, 2952 : 0, 9344 : 0, 9978 : 0, 13323 : 0 },
+        1 : { 2849 : 0, 2952 : 0, 9344 : 0, 9978 : 0, 13323 : 0 },
+        2 : { 2849 : 0, 2952 : 0, 9344 : 0, 9978 : 0, 13323 : 0 },
+        3 : { 2849 : 0, 2952 : 0, 9344 : 0, 9978 : 0, 13323 : 0 },
+        4 : { 2849 : 0, 2952 : 0, 9344 : 0, 9978 : 0, 13323 : 0 },
+        5 : { 2849 : 0, 2952 : 0, 9344 : 0, 9978 : 0, 13323 : 0 },
+        6 : { 2849 : 0, 2952 : 0, 9344 : 0, 9978 : 0, 13323 : 0 },
     };
 
     for (var currentBlock in assembledResults.streetResults[street].block)
@@ -1696,18 +1760,25 @@ function HandleParkingTicketRadioToggle(radioIndex)
 
         case 2:
             newMinDate = '2017-01-01';
+            newMaxDate = '2019-12-31';
+        break;
 
-            // Future proofing:
-            if (moment().year() > 2019)
+        case 3:
+            newMinDate = '2020-01-01';
+            newMaxDate = '2025-12-31';
+        break;
+
+        case 4:
+            // Current-year dataset: January 1st of this year through yesterday.
+            newMinDate = moment().startOf('year');
+            newMaxDate = moment().subtract(1, 'days');
+            if (newMaxDate.isBefore(newMinDate))
             {
-                
-                newMaxDate = '2019-12-31';
+                // First days of January: widen so the picker range stays valid
+                newMinDate = newMaxDate.clone().subtract(6, 'days');
             }
-            else
-            {
-                newMaxDate = moment().subtract(1, 'days');
-            }
-            
+            newMinDate = newMinDate.format('YYYY-MM-DD');
+            newMaxDate = newMaxDate.format('YYYY-MM-DD');
         break;
     }
 
@@ -2159,7 +2230,7 @@ async function QueryParkingTicketDB(streetNames, DBURL)
     
     // Exclude drinking water bylaw tickets for the 21017-2019 DB:
     var bylawString = "";
-    if (GetSelectedParkingTicketDBIndex() == 2)
+    if (GetSelectedParkingTicketDBIndex() >= 2)
     {
         var bylawString 	= "&exclude.bylaw=12086";
     }			

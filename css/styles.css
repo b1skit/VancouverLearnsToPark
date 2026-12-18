@@ -198,6 +198,22 @@ p.checkbox_and_label label
 	font-size: 32px;
 }
 
+.dot-icon_13323
+{
+	background-image: url("../leaflet/images/dot-icon_13323.png");
+    text-align:center;
+	color:White; 
+	font-size: 18px;
+}
+
+.dot-icon-2x_13323
+{
+	background-image: url("../leaflet/images/dot-icon-2x_13323.png");
+    text-align:center;
+	color:White; 
+	font-size: 32px;
+}
+
 .dot-icon_9978
 {
 	background-image: url("../leaflet/images/dot-icon_9978.png");
