@@ -1,5 +1,5 @@
 // Initialize the Leaflet map, and center it on Vancouver:
-var theMap = L.map('mapid').setView([49.2825, -123.1205], 15);	// Start on downtown Vancouver, close enough that tickets stream immediately
+var theMap = L.map('mapid').setView([49.2820, -123.1210], (window.innerWidth >= 900) ? 15 : 14);	// Start centred on downtown (Coal Harbour to False Creek); phone layout one level wider
 		
 // Add a street-style tile layer to the map (OpenStreetMap standard, token-free):
 L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
@@ -213,7 +213,8 @@ var sidebar = L.control.sidebar(
         position: 'left',
         container: 'sidebar'
     }
-    ).addTo(theMap).open('home');
+    ).addTo(theMap);
+if (window.innerWidth >= 900) sidebar.open('home');	// Phone layout starts on the map (the panel is a full-screen drawer below 768px); desktop still opens the filters
 
 // Set a notification for when the panel is opened
 sidebar.on('content', function (ev) {
