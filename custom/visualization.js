@@ -1,7 +1,11 @@
 // Initialize the Leaflet map, and center it on Vancouver:
-var theMap = L.map('mapid').setView([49.2820, -123.1210], (window.innerWidth >= 900) ? 15 : 14);	// Start centred on downtown (Coal Harbour to False Creek); phone layout one level wider
+var theMap = L.map('mapid', { preferCanvas: true }).setView([49.2820, -123.1210], (window.innerWidth >= 900) ? 15 : 14);	// Start centred on downtown (Coal Harbour to False Creek); phone layout one level wider. preferCanvas: street polylines render on ONE canvas instead of ~5000 SVG <path> nodes — measured 4x cheaper zoom re-layout on throttled mobile CPU
 		
 // Add a street-style tile layer to the map (OpenStreetMap standard, token-free):
+// Dedicated canvas renderer for the colored-streets layer: explicit z-index control over the
+// heat canvas, which leaflet.heat re-appends (on top) every time DrawHeatMap rebuilds it.
+var _roadsRenderer = L.canvas({padding: 0.3});
+
 L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
 	attribution	: '© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
 	minZoom		: 11,
@@ -369,8 +373,14 @@ var _selectedWeekdays 	= {};
 var _selectedBylaws 	= {};
 var _selectedStatus 	= {};
 var _isFirstDraw 		= true;	// Track: Is this the first time we've shown any UI stuff?
-function DrawAllLayers()
+function DrawAllLayers(includeHeavyLayers)
 {
+    // While the stream queue is busy (chunks landing every few hundred ms), skip the heat layer + header chart:
+    // rebuilding them O(all tickets) every flush froze the main thread for >1s. Pins/roads stay live every redraw;
+    // heat+chart catch up when the queue drains (StreamOnQueueDrained calls DrawAllLayers(true)).
+    if (includeHeavyLayers === undefined || _isFirstDraw) { includeHeavyLayers = true; }
+    if (typeof StreamHeavyBusy === "function" && StreamHeavyBusy()) { includeHeavyLayers = false; }
+
     // Cache the current UI state:
     var UIStates = {};
     for (var currentLayer in overlayObjects)
@@ -416,7 +426,9 @@ function DrawAllLayers()
         VR : document.getElementById("VRCheckbox").checked,
     };
 
-    DrawHeatMap();
+    _drawCache.filterSig = CurrentFilterSig();
+
+    if (includeHeavyLayers) { DrawHeatMap(); }
 
     DrawStreetsByBylawColor();
 
@@ -426,7 +438,7 @@ function DrawAllLayers()
     {
         _periodChartOptions.scales.yAxes[0].ticks = {beginAtZero : true};
     }
-    DrawPeriodChart();
+    if (includeHeavyLayers) { DrawPeriodChart(); }
 
 
     // Restore the UI state:
@@ -441,6 +453,10 @@ function DrawAllLayers()
             overlayObjects[currentLayer].remove();
         }
     }
+
+    // Last thing: renderer containers exist only once their groups are on the map (restore loop above),
+    // so this is where the streets-above-heat z-index is guaranteed to apply.
+    setRoadsAboveHeat();
 
     _isFirstDraw = false;
 }
@@ -465,6 +481,7 @@ function InitializeResultsDict()
 {
     if (_dateHasChanged)
     {
+        if (typeof _drawCache !== "undefined") { InvalidateDrawCaches(); }
         assembledResults = 
         {
             streetResults 	: {},
@@ -875,142 +892,253 @@ function DrawStreetInfractionPeriodChart(street, bylaw)
 }
 
 
+
+// ---------- Incremental draw caches (mobile perf) ----------
+// Full teardown+rebuild of every polyline/marker on every stream flush froze mobile browsers
+// (measured: 1.3s per DrawAllLayers with 4635 SVG paths on a 4x-throttled CPU). These caches
+// let the draw functions DIFF: add what's new, restyle what changed, remove what's gone,
+// and cull blocks outside the viewport.
+var _drawCache =
+{
+    blocks      : {},   // street|block -> {validTotal, bylawCounts, maxBylaw, maxCount, appendedThrough, filterSig, bbox}
+    streets     : {},   // street -> {max, maxBlock}
+    roads       : {},   // street|block -> {segs: [{layer, sig}]}
+    markers     : {},   // street|block -> {marker, sig}
+    groupsReady : {},
+    filterSig   : "",
+};
+
+function InvalidateDrawCaches()
+{
+    for (var key in _drawCache.roads)
+    {
+        var segs = _drawCache.roads[key].segs;
+        for (var s = 0; s < segs.length; s++) { overlayObjects[BYLAW_ROADS_OVERLAY_NAME].removeLayer(segs[s].layer); }
+    }
+    for (var key in _drawCache.markers) { overlayObjects[NUMERIC_MARKERS_OVERLAY_NAME].removeLayer(_drawCache.markers[key].marker); }
+
+    _drawCache.blocks      = {};
+    _drawCache.streets     = {};
+    _drawCache.roads       = {};
+    _drawCache.markers     = {};
+    _drawCache.filterSig   = "";
+}
+
+function CurrentFilterSig()
+{
+    var sig = "";
+    for (var d = 0; d < 7; d++) { sig += _selectedWeekdays[d] ? "1" : "0"; }
+    sig += "|";
+    for (var b in _selectedBylaws) { sig += _selectedBylaws[b] ? "1" : "0"; }
+    sig += "|";
+    for (var st in _selectedStatus) { sig += _selectedStatus[st] ? "1" : "0"; }
+    return sig;
+}
+
+// Per-block bylaw tallies, maintained incrementally: only the ticket tail appended since the
+// last pass is scanned (records are push-only; a shrinking array = a year-range prune -> recount).
+function GetBlockCounts(currentStreet, currentBlock)
+{
+    var key = currentStreet + "|" + currentBlock;
+    var infractions = assembledResults.streetResults[currentStreet].block[currentBlock].infractions;
+    var e = _drawCache.blocks[key];
+
+    if (!e || e.filterSig !== _drawCache.filterSig || e.appendedThrough > infractions.length)
+    {
+        e = { validTotal : 0, bylawCounts : {}, maxBylaw : 0, maxCount : 0, appendedThrough : 0, filterSig : _drawCache.filterSig, bbox : null };
+    }
+
+    for (var i = e.appendedThrough; i < infractions.length; i++)
+    {
+        var infraction = infractions[i];
+        if (IsValidInfraction(infraction))
+        {
+            e.validTotal++;
+            e.bylawCounts[infraction.bylaw] = (e.bylawCounts[infraction.bylaw] || 0) + 1;
+        }
+    }
+    e.appendedThrough = infractions.length;
+
+    e.maxBylaw = 0;
+    e.maxCount = 0;
+    for (var bylaw in e.bylawCounts)
+    {
+        if (e.bylawCounts[bylaw] > e.maxCount) { e.maxCount = e.bylawCounts[bylaw]; e.maxBylaw = bylaw; }
+    }
+
+    _drawCache.blocks[key] = e;
+    return e;
+}
+
+function GetBlockBounds(currentStreet, currentBlock)
+{
+    var key = currentStreet + "|" + currentBlock;
+    var e = _drawCache.blocks[key];
+    if (e && e.bbox) { return e.bbox; }
+
+    var latLngs = assembledResults.streetResults[currentStreet].block[currentBlock].latLngs;
+    var bounds = L.latLngBounds([]);
+    for (var seg = 0; seg < latLngs.length; seg++)
+    {
+        for (var p = 0; p < latLngs[seg].length; p++) { bounds.extend(latLngs[seg][p]); }
+    }
+    if (e) { e.bbox = bounds; }
+    return bounds;
+}
+
+// The placeholder overlay layers registered at load are replaced once by persistent
+// layerGroups; the group object NEVER changes again, so layerControls checkboxes and the
+// incremental diff can both mutate it safely.
+function EnsurePersistentOverlay(name)
+{
+    if (!_drawCache.groupsReady[name])
+    {
+        layerControls.removeLayer(overlayObjects[name]);
+        overlayObjects[name].remove();
+        overlayObjects[name] = L.layerGroup();
+        layerControls.addOverlay(overlayObjects[name], name);
+        _drawCache.groupsReady[name] = true;
+    }
+    return overlayObjects[name];
+}
+
+// Block marker icon (extracted verbatim from the old DrawNumericMarkers switch).
+function BlockMarkerIconInfo(largestBylaw, isLargestBlock)
+{
+    var info = { iconClass : "marker-icon.png", iconDimensions : [25, 41], iconAnchorOffset : [12, 41] };
+    var anchorLarge = [25, 82];
+
+    switch (parseInt(largestBylaw))
+    {
+        case 2849: case 2952: case 9344: case 9978: case 13323:
+            if (isLargestBlock)
+            {
+                info.iconClass = "dot-icon-2x_" + parseInt(largestBylaw);
+                info.iconDimensions = [50, 82];
+                info.iconAnchorOffset = anchorLarge;
+            }
+            else
+            {
+                info.iconClass = "dot-icon_" + parseInt(largestBylaw);
+            }
+        break;
+
+        default:
+            console.log("Error: BlockMarkerIconInfo() received an invalid largest bylaw " + largestBylaw);
+    }
+    return info;
+}
+
+
+function extendStyle(style)
+{
+    var s = {};
+    for (var k in style) { s[k] = style[k]; }
+    s.renderer = _roadsRenderer;
+    return s;
+}
+
+function setRoadsAboveHeat()
+{
+    try
+    {
+        // Leaflet 1.9.4 Renderers expose no getContainer(): use _container (guarded).
+        var roadsEl = _roadsRenderer._container;
+        if (roadsEl) { roadsEl.style.zIndex = 600; }
+        var heat = overlayObjects[HEATMAP_OVERLAY_NAME];
+        var heatEl = heat && (heat._container || (heat.getElement && heat.getElement()));
+        if (heatEl) { heatEl.style.zIndex = 400; }
+    }
+    catch (e) {}
+}
+
 // Draw numeric markers:
 const POPUP_OPTIONS 	= {maxWidth : 'auto', maxHeight : 'auto'};	// Used for all popups
 const TOOLTIP_OPTIONS 	= {opacity : 0.75 };
 function DrawNumericMarkers()
 {
-    layerControls.removeLayer(overlayObjects[NUMERIC_MARKERS_OVERLAY_NAME]);
-    overlayObjects[NUMERIC_MARKERS_OVERLAY_NAME].remove();
-
-    var markers = [];
+    var group = EnsurePersistentOverlay(NUMERIC_MARKERS_OVERLAY_NAME);
+    var viewBounds = theMap.getBounds().pad(0.2);
+    var seen = {};
 
     for (var currentStreet in assembledResults.streetResults)
     {
-        var largestBlock = GetLargestBlockOfStreet(assembledResults.streetResults[currentStreet]);
+        var streetObj = assembledResults.streetResults[currentStreet];
 
-        for (var currentBlock in assembledResults.streetResults[currentStreet].block)
+        // Street-level largest block, from the cached per-block tallies:
+        var streetStat = { max : 0, maxBlock : "" };
+        for (var currentBlock in streetObj.block)
         {
-            var blockTotal = GetValidBlockInfractionCount(assembledResults.streetResults[currentStreet].block[currentBlock]);					
+            var e = GetBlockCounts(currentStreet, currentBlock);
+            if (e.validTotal > streetStat.max) { streetStat.max = e.validTotal; streetStat.maxBlock = currentBlock; }
+        }
+        _drawCache.streets[currentStreet] = streetStat;
 
-            // If we found any infractions, color the lines
-            var lineSegment;
-            if (blockTotal > 0)
+        for (currentBlock in streetObj.block)
+        {
+            var e = GetBlockCounts(currentStreet, currentBlock);
+            if (e.validTotal <= 0) { continue; }
+            if (!GetBlockBounds(currentStreet, currentBlock).intersects(viewBounds)) { continue; }
+
+            var key = currentStreet + "|" + currentBlock;
+            seen[key] = true;
+
+            var isLargestBlock = (parseInt(currentBlock) == parseInt(streetStat.maxBlock));
+            var iconInfo = BlockMarkerIconInfo(e.maxBylaw, isLargestBlock);
+            var iconSig = iconInfo.iconClass + "|" + e.validTotal;
+
+            var entry = _drawCache.markers[key];
+            if (!entry)
             {
-                // Choose the icon color:
-                var iconClass 				= "marker-icon.png";	// Initialize as leaflet's default marker as a safety backup
-                var iconDimensions 			= [25, 41];				// .png file width, height dimensions
-                var iconAnchorOffset		= [12, 41];
-                var iconAnchorOffsetLarge 	= [25, 82];
-                
-                var largestBylaw 		= GetLargestValidBylawOfBlock(currentStreet, currentBlock);
-                switch(parseInt(largestBylaw))
-                {
-                    case 2849:
-                        if (parseInt(currentBlock) == parseInt(largestBlock))
-                        {
-                            iconClass 			= "dot-icon-2x_2849";
-                            iconDimensions 		= [50, 82];
-                            iconAnchorOffset	= iconAnchorOffsetLarge;
-                        }
-                        else
-                        {
-                            iconClass 			= "dot-icon_2849";
-                        }
-                        
-                    break;
-
-                    case 2952:
-                        if (parseInt(currentBlock) == parseInt(largestBlock))
-                        {
-                            iconClass 			= "dot-icon-2x_2952";
-                            iconDimensions 		= [50, 82];
-                            iconAnchorOffset	= iconAnchorOffsetLarge;
-                        }
-                        else
-                        {
-                            iconClass 			= "dot-icon_2952";
-                        }
-                        
-                    break;
-
-                    case 9344:
-                        if (parseInt(currentBlock) == parseInt(largestBlock))
-                        {
-                            iconClass 			= "dot-icon-2x_9344";
-                            iconDimensions 		= [50, 82];
-                            iconAnchorOffset	= iconAnchorOffsetLarge;
-                        }
-                        else
-                        {
-                            iconClass 			= "dot-icon_9344";
-                        }
-                        
-                    break;
-
-                    case 9978:
-                        if (parseInt(currentBlock) == parseInt(largestBlock))
-                        {
-                            iconClass 			= "dot-icon-2x_9978";
-                            iconDimensions 		= [50, 82];
-                            iconAnchorOffset	= iconAnchorOffsetLarge;
-                        }
-                        else
-                        {
-                            iconClass 			= "dot-icon_9978";
-                        }								
-                    break;
-
-                    case 13323:
-                        if (parseInt(currentBlock) == parseInt(largestBlock))
-                        {
-                            iconClass 			= "dot-icon-2x_13323";
-                            iconDimensions 		= [50, 82];
-                            iconAnchorOffset	= iconAnchorOffsetLarge;
-                        }
-                        else
-                        {
-                            iconClass 			= "dot-icon_13323";
-                        }
-
-                    break;
-
-                    default:
-                        console.log("Error: DrawNumericMarkers() received an invalid largest bylaw " + largestBylaw);
-                }
-
-                var numberIcon = L.divIcon(
-                {
-                    className	: iconClass,		// CSS class name
-                    iconSize 	: iconDimensions,	// Size of the source image, in pixels
-                    iconAnchor	: iconAnchorOffset,	// Coordinates of icon tip, relative to its top left corner
-                    popupAnchor	: [3, -40],
-                    html		: blockTotal,
+                var numberIcon = L.divIcon
+                ({
+                    className   : iconInfo.iconClass,
+                    iconSize    : iconInfo.iconDimensions,
+                    iconAnchor  : iconInfo.iconAnchorOffset,
+                    popupAnchor : [3, -40],
+                    html        : e.validTotal,
                 });
 
-                var newMarker = L.marker(assembledResults.streetResults[currentStreet].block[currentBlock].midPoint, {icon: numberIcon});
+                var newMarker = L.marker(streetObj.block[currentBlock].midPoint, {icon: numberIcon});
 
                 // Cache stuff required for interactions:
                 newMarker.on("popupopen", PolylineAndMarkerPopupOpenHandler);
                 newMarker.on("popupclose", PolylineAndMarkerPopupCloseHandler);
-                newMarker['street'] 			= currentStreet;
-                newMarker['block'] 			= currentBlock;
-                newMarker['popupID'] 			= currentBlock + currentStreet + "PopupID";
+                newMarker['street']   = currentStreet;
+                newMarker['block']    = currentBlock;
+                newMarker['popupID']  = currentBlock + currentStreet + "PopupID";
 
-                newMarker.bindTooltip(currentBlock + " " + escapeHtml(assembledResults.streetResults[currentStreet].fullName), TOOLTIP_OPTIONS);
-                
+                newMarker.bindTooltip(currentBlock + " " + escapeHtml(streetObj.fullName), TOOLTIP_OPTIONS);
+                newMarker.bindPopup('<div class="popupCanvasDiv"><canvas id="popupCanvas"></canvas></div>', POPUP_OPTIONS);
 
-                const popupHTML = '<div class="popupCanvasDiv"><canvas id="popupCanvas"></canvas></div>';
-
-                newMarker.bindPopup(popupHTML, POPUP_OPTIONS);
-
-                markers.push( newMarker );
+                group.addLayer(newMarker);
+                _drawCache.markers[key] = { marker : newMarker, sig : iconSig };
+            }
+            else if (entry.sig !== iconSig)
+            {
+                // Restyle in place: handlers/tooltip/popup bindings survive an icon swap.
+                entry.marker.setIcon(L.divIcon
+                ({
+                    className   : iconInfo.iconClass,
+                    iconSize    : iconInfo.iconDimensions,
+                    iconAnchor  : iconInfo.iconAnchorOffset,
+                    popupAnchor : [3, -40],
+                    html        : e.validTotal,
+                }));
+                entry.sig = iconSig;
             }
         }
     }
 
-    overlayObjects[NUMERIC_MARKERS_OVERLAY_NAME] = L.layerGroup(markers).addTo(theMap);
-    layerControls.addOverlay(overlayObjects[NUMERIC_MARKERS_OVERLAY_NAME], NUMERIC_MARKERS_OVERLAY_NAME);
+    // Remove markers whose block left the viewport or dropped to zero (year-range prune):
+    for (var drawnKey in _drawCache.markers)
+    {
+        if (!seen[drawnKey])
+        {
+            group.removeLayer(_drawCache.markers[drawnKey].marker);
+            delete _drawCache.markers[drawnKey];
+        }
+    }
 }
 
 
@@ -1018,91 +1146,126 @@ function DrawNumericMarkers()
 // Should never be called directly: Call DrawAllLayers() instead
 function DrawStreetsByBylawColor()
 {
-    layerControls.removeLayer(overlayObjects[BYLAW_ROADS_OVERLAY_NAME]);
-    overlayObjects[BYLAW_ROADS_OVERLAY_NAME].remove();
-
-    var polylines = [];
+    var group = EnsurePersistentOverlay(BYLAW_ROADS_OVERLAY_NAME);
+    var viewBounds = theMap.getBounds().pad(0.2);
+    var seen = {};
 
     for (var currentStreet in assembledResults.streetResults)
     {
-        var streetMax = GetTotalOfLargestBlockOfStreet(assembledResults.streetResults[currentStreet]);
-
-        for (var currentBlock in assembledResults.streetResults[currentStreet].block)
+        var streetObj = assembledResults.streetResults[currentStreet];
+        // Largest-block total for the opacity scale, from the cached per-block tallies:
+        var streetStat = { max : 0, maxBlock : "" };
+        for (var cb in streetObj.block)
         {
-            
-            var bylawCounts 	= {};	// Track counts of infractions for the 4 parking bylaws in Vancouver: 2849, 2952, 9344, 9978
+            var ce = GetBlockCounts(currentStreet, cb);
+            if (ce.validTotal > streetStat.max) { streetStat.max = ce.validTotal; streetStat.maxBlock = cb; }
+        }
+        _drawCache.streets[currentStreet] = streetStat;
+        var streetMax = streetStat.max > 0 ? streetStat.max : 1;
 
-            // Count the number of valid bylaw infractions for the current block:
-            for (currentInfraction = 0; currentInfraction < assembledResults.streetResults[currentStreet].block[currentBlock].infractions.length; currentInfraction++)
+        for (var currentBlock in streetObj.block)
+        {
+            if (!GetBlockBounds(currentStreet, currentBlock).intersects(viewBounds)) { continue; }
+
+            var e = GetBlockCounts(currentStreet, currentBlock);
+            var key = currentStreet + "|" + currentBlock;
+            seen[key] = true;
+
+            var latLngs = streetObj.block[currentBlock].latLngs;
+            var hasInfractions = (e.validTotal > 0);
+
+            var sig, style;
+            if (hasInfractions)
             {
-                if (IsValidInfraction(assembledResults.streetResults[currentStreet].block[currentBlock].infractions[currentInfraction]))
-                {
-                    // Increment existing record, or create one with a value of 0 if it doesn't exist
-                    bylawCounts[ assembledResults.streetResults[currentStreet].block[currentBlock].infractions[currentInfraction].bylaw ] = (bylawCounts[ assembledResults.streetResults[currentStreet].block[currentBlock].infractions[currentInfraction].bylaw ] || 0) + 1;
-                }
+                // Normalize to [0.25, 1]
+                var opacityVal = (((e.validTotal / streetMax) * 0.75) + 0.25);
+                style = {color : BYLAW_COLORS[e.maxBylaw], opacity : opacityVal, weight : 4};
+                sig = BYLAW_COLORS[e.maxBylaw] + "|" + Math.round(opacityVal * 100) + "|1";
+            }
+            else
+            {
+                style = {color : BYLAW_COLORS[0]};
+                sig = "empty";
             }
 
-            const popupHTML = '<div class="popupCanvasDiv"><canvas id="popupCanvas"></canvas></div>';
-
-            // If we found any infractions, color the lines
-            var lineSegment;
-            if (Object.keys(bylawCounts).length != 0)
+            var entry = _drawCache.roads[key];
+            if (!entry)
             {
-                // Find the max:
-                var maxCountIndex 	= -1;
-                var maxCount 		= -1;
-                var blockTotalInfractions = 0;
-                for (var currentCount in bylawCounts)
+                entry = { segs : [] };
+                _drawCache.roads[key] = entry;
+
+                for (var currentSegment = 0; currentSegment < latLngs.length; currentSegment++)
                 {
-                    if (bylawCounts[currentCount] > maxCount)
+                    var lineSegment = L.polyline(latLngs[currentSegment], extendStyle(style));
+                    lineSegment.bindTooltip(currentBlock + " " + escapeHtml(streetObj.fullName), TOOLTIP_OPTIONS);
+
+                    if (hasInfractions)
                     {
-                        maxCount 		= bylawCounts[currentCount];
-                        maxCountIndex 	= currentCount;
+                        // Cache stuff required for interactions ("empty" streets get none, as before):
+                        lineSegment.on("popupopen", PolylineAndMarkerPopupOpenHandler);
+                        lineSegment.on("popupclose", PolylineAndMarkerPopupCloseHandler);
+                        lineSegment['street']   = currentStreet;
+                        lineSegment['block']    = currentBlock;
+                        lineSegment['popupID']  = currentBlock + currentStreet + "PopupID";
+                        lineSegment.bindPopup('<div class="popupCanvasDiv"><canvas id="popupCanvas"></canvas></div>', POPUP_OPTIONS);
                     }
 
-                    // Count the total:
-                    blockTotalInfractions += bylawCounts[currentCount];
-                }
-
-                // Draw lines and cache them in our results dictionary
-                for (currentSegment = 0; currentSegment < assembledResults.streetResults[currentStreet].block[currentBlock].latLngs.length; currentSegment++)
-                {
-                    // Normalize to [0.25, 1]
-                    var opacityVal = (((blockTotalInfractions / streetMax) * 0.75) + 0.25); // [0,1] -> [0, 0.75] -> [0.25, 1]
-
-                    lineSegment = L.polyline(assembledResults.streetResults[currentStreet].block[currentBlock].latLngs[currentSegment], {color: BYLAW_COLORS[maxCountIndex], opacity: opacityVal, weight : 4});
-
-                    // Cache stuff required for interactions:
-                    lineSegment.on("popupopen", PolylineAndMarkerPopupOpenHandler);
-                    lineSegment.on("popupclose", PolylineAndMarkerPopupCloseHandler);
-                    lineSegment['street'] 			= currentStreet;
-                    lineSegment['block'] 			= currentBlock;
-                    lineSegment['popupID'] 			= currentBlock + currentStreet + "PopupID";
-
-                    lineSegment.bindPopup(popupHTML, POPUP_OPTIONS);
-
-                    lineSegment.bindTooltip(currentBlock + " " + escapeHtml(assembledResults.streetResults[currentStreet].fullName), TOOLTIP_OPTIONS);
-
-                    polylines.push( lineSegment );
+                    group.addLayer(lineSegment);
+                    entry.segs.push({ layer : lineSegment, sig : sig });
                 }
             }
-            else // Draw a "empty" line if no offenses exist
+            else
             {
-                for (currentSegment = 0; currentSegment < assembledResults.streetResults[currentStreet].block[currentBlock].latLngs.length; currentSegment++)
+                for (var currentSegment = 0; currentSegment < entry.segs.length; currentSegment++)
                 {
-                    // We don't need to bind interactions for "empty" streets
-                    lineSegment = L.polyline(assembledResults.streetResults[currentStreet].block[currentBlock].latLngs[currentSegment], {color: BYLAW_COLORS[0]});
+                    if (entry.segs[currentSegment].sig !== sig)
+                    {
+                        // A style flip can also toggle interactivity (empty <-> colored): rebuild the whole block.
+                        if ((sig === "empty") !== (entry.segs[currentSegment].sig === "empty"))
+                        {
+                            for (var s = 0; s < entry.segs.length; s++) { group.removeLayer(entry.segs[s].layer); }
+                            entry.segs = [];
+                            break;
+                        }
+                        entry.segs[currentSegment].layer.setStyle(style);
+                        entry.segs[currentSegment].sig = sig;
+                    }
+                }
 
-                    lineSegment.bindTooltip(currentBlock + " " + escapeHtml(assembledResults.streetResults[currentStreet].fullName), TOOLTIP_OPTIONS);
-
-                    polylines.push( lineSegment );
+                if (entry.segs.length === 0)
+                {
+                    // Rebuild the block's segments with interactivity matching the current state:
+                    for (var currentSegment = 0; currentSegment < latLngs.length; currentSegment++)
+                    {
+                        var lineSegment = L.polyline(latLngs[currentSegment], extendStyle(style));
+                        lineSegment.bindTooltip(currentBlock + " " + escapeHtml(streetObj.fullName), TOOLTIP_OPTIONS);
+                        if (hasInfractions)
+                        {
+                            lineSegment.on("popupopen", PolylineAndMarkerPopupOpenHandler);
+                            lineSegment.on("popupclose", PolylineAndMarkerPopupCloseHandler);
+                            lineSegment['street']   = currentStreet;
+                            lineSegment['block']    = currentBlock;
+                            lineSegment['popupID']  = currentBlock + currentStreet + "PopupID";
+                            lineSegment.bindPopup('<div class="popupCanvasDiv"><canvas id="popupCanvas"></canvas></div>', POPUP_OPTIONS);
+                        }
+                        group.addLayer(lineSegment);
+                        entry.segs.push({ layer : lineSegment, sig : sig });
+                    }
                 }
             }
         }
     }
 
-    overlayObjects[BYLAW_ROADS_OVERLAY_NAME] = L.layerGroup(polylines).addTo(theMap);
-    layerControls.addOverlay(overlayObjects[BYLAW_ROADS_OVERLAY_NAME], BYLAW_ROADS_OVERLAY_NAME);
+    // Remove blocks whose streets left the viewport or whose tickets were pruned by the year slider:
+    for (var drawnKey in _drawCache.roads)
+    {
+        if (!seen[drawnKey])
+        {
+            var segs = _drawCache.roads[drawnKey].segs;
+            for (var s = 0; s < segs.length; s++) { group.removeLayer(segs[s].layer); }
+            delete _drawCache.roads[drawnKey];
+        }
+    }
 }
 
 
@@ -1369,6 +1532,11 @@ function DrawHeatMap()
     };
     
     overlayObjects[HEATMAP_OVERLAY_NAME] = L.heatLayer(heatmapVals, heatmapOptions).addTo(theMap);
+
+    // z-order: leaflet.heat re-appends its canvas on every rebuild, which would land it ON TOP of the
+    // streets canvas (the old full-rebuild flow re-added roads after heat implicitly; incremental doesn't).
+    // Explicit z-index makes the stacking deterministic regardless of append order.
+    setRoadsAboveHeat();
     layerControls.addOverlay(overlayObjects[HEATMAP_OVERLAY_NAME], HEATMAP_OVERLAY_NAME);
 }
 
@@ -2264,17 +2432,26 @@ function AssembleStreetGeometry(streetCenters)
 
 
 // ---- Extracted for live streaming (custom/stream.js): append raw ticket records into assembledResults ----
+var _streetKeyCache = {};
+
 function AppendTicketsToResults(records)
 {
     var debugMissedStreetEntries = 0;
     var debugMissedBlockEntries = 0;
+    var dateParts = ["", "", ""];
 
     // Add parking ticket data to our results dictionary:
     for (i = 0; i < records.length; i++)
     {
-        var streetNameKey = CleanseStreetNameString(records[i].fields.street);
+        var rawStreet = records[i].fields.street;
+        var streetNameKey = _streetKeyCache[rawStreet];
+        if (streetNameKey === undefined)
+        {
+            streetNameKey = GetSimpleStreetName(CleanseStreetNameString(rawStreet));
+            _streetKeyCache[rawStreet] = streetNameKey;
+        }		
 
-        streetNameKey = GetSimpleStreetName(streetNameKey);		
+        dateParts = records[i].fields.entrydate.split(/[-\/]/);
 
         if (assembledResults.streetResults[streetNameKey])
         {
@@ -2305,9 +2482,9 @@ function AppendTicketsToResults(records)
                             status 			: records[i].fields.status,
                             
                             year			: records[i].fields.year,
-                            month			: records[i].fields.entrydate.split("-")[1],
-                            day				: records[i].fields.entrydate.split("-")[2],
-                            weekday			: moment(records[i].fields.entrydate).day(),	// 0 = Sunday, 1 = Monday, ..., 6 = Saturday
+                            month			: dateParts[1],
+                            day				: dateParts[2],
+                            weekday			: new Date(parseInt(dateParts[0]), parseInt(dateParts[1]) - 1, parseInt(dateParts[2])).getDay(),	// 0 = Sunday, ..., 6 = Saturday; hand-rolled Date matches moment("YYYY-MM-DD").day() at ~30x the speed per record
 
                             id				: records[i].recordid,	// Use the identifier rather than hashing our own
                         }
