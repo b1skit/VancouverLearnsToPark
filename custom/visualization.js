@@ -458,6 +458,10 @@ function DrawAllLayers(includeHeavyLayers)
     // so this is where the streets-above-heat z-index is guaranteed to apply.
     setRoadsAboveHeat();
 
+    // Canvas layers skip pixel updates mid-zoom-animation; queue one replay at settle so chunk data
+    // that landed during the animation is not left unrendered until the next pan.
+    if (theMap._animatingZoom) { StreamScheduleRedraw(); }
+
     _isFirstDraw = false;
 }
 
@@ -915,7 +919,10 @@ function InvalidateDrawCaches()
         var segs = _drawCache.roads[key].segs;
         for (var s = 0; s < segs.length; s++) { overlayObjects[BYLAW_ROADS_OVERLAY_NAME].removeLayer(segs[s].layer); }
     }
-    for (var key in _drawCache.markers) { overlayObjects[NUMERIC_MARKERS_OVERLAY_NAME].removeLayer(_drawCache.markers[key].marker); }
+    if (overlayObjects[NUMERIC_MARKERS_OVERLAY_NAME] && overlayObjects[NUMERIC_MARKERS_OVERLAY_NAME].clearMarkers)
+    {
+        overlayObjects[NUMERIC_MARKERS_OVERLAY_NAME].clearMarkers();
+    }
 
     _drawCache.blocks      = {};
     _drawCache.streets     = {};
@@ -993,10 +1000,15 @@ function EnsurePersistentOverlay(name)
 {
     if (!_drawCache.groupsReady[name])
     {
+        var wasOnMap = theMap.hasLayer(overlayObjects[name]);
         layerControls.removeLayer(overlayObjects[name]);
         overlayObjects[name].remove();
-        overlayObjects[name] = L.layerGroup();
+        overlayObjects[name] = (name === NUMERIC_MARKERS_OVERLAY_NAME) ? L.markerCanvasLayer() : L.layerGroup();
         layerControls.addOverlay(overlayObjects[name], name);
+        // Carry the map-attached state across the swap: the UI-state snapshot in DrawAllLayers was
+        // taken BEFORE this replacement, so its restore loop can't be relied on to re-add us — a
+        // layer created mid-pass stayed off-map in warm cache loads (markers invisible until a pan).
+        if (wasOnMap) { theMap.addLayer(overlayObjects[name]); }
         _drawCache.groupsReady[name] = true;
     }
     return overlayObjects[name];
@@ -1052,14 +1064,244 @@ function setRoadsAboveHeat()
     catch (e) {}
 }
 
+// ---- Canvas marker renderer (mobile perf) ----
+// The numbered block markers used to be hundreds of DOM <div> icons: every zoom animation wrote
+// one transform per marker per frame and every stream flush swapped icons (measured: marker layer
+// doubled main-thread blocking during pans). One canvas paints the SAME PNGs + numbers for a
+// fraction of the cost; clicks/hover are hit-tested at map level.
+var _markerImgs = {};
+function GetMarkerImage(cssClass)
+{
+    if (!_markerImgs[cssClass])
+    {
+        var img = new Image();
+        img.src = "leaflet/images/" + cssClass + ".png";   // same assets the CSS div icons used
+        _markerImgs[cssClass] = img;
+    }
+    return _markerImgs[cssClass];
+}
+
+var MarkerCanvasLayer = L.Layer.extend
+({
+    onAdd: function (map)
+    {
+        this._map = map;
+        if (!this._container)
+        {
+            this._container = L.DomUtil.create("canvas", "leaflet-zoom-animated", map.getPanes().markerPane);
+            this._container.style.pointerEvents = "none";   // map-level hit testing instead
+            this._ctx = this._container.getContext("2d");
+            this._fontFamily = getComputedStyle(document.body).fontFamily || "sans-serif";
+            this._hits = [];
+            this._list = [];
+
+            // One shared invisible marker owns the popup + its open/close handlers, so the canvas
+            // path runs the exact same popup/donut code as the old per-DOM-marker path.
+            this._helper = L.marker([0, 0], { icon: L.divIcon({ className: "marker-popup-helper", iconSize: [0, 0] }), interactive: false })
+                .bindPopup('<div class="popupCanvasDiv"><canvas id="popupCanvas"></canvas></div>', POPUP_OPTIONS);
+            this._helper.on("popupopen", PolylineAndMarkerPopupOpenHandler);
+            this._helper.on("popupclose", PolylineAndMarkerPopupCloseHandler);
+
+            if (this._helper._popup) { this._helper._popup.options.offset = [3, -40]; }   // matches the old divIcon popupAnchor
+            map.addLayer(this._helper);   // openPopup() no-ops unless the marker is on the map
+
+            this._tooltip = L.tooltip(TOOLTIP_OPTIONS);
+            this._lastMoveAt = 0;
+
+            map.on("click", this._onClick, this);
+            map.on("mousemove", this._onMouseMove, this);
+        }
+
+        this._container.style.display = "";   // onRemove hides it; a re-add (checkbox or restore cycle) must show it again
+        map.on({ moveend: this._reset, zoomend: this._reset, viewreset: this._reset, resize: this._reset, zoomanim: this._onAnimZoom }, this);
+        // Redraw on EVERY onAdd, not just the first: the restore cycle re-adds us after the last
+        // DrawNumericMarkers of a pass filled _list, and the canvas pixel buffer is reset meanwhile.
+        this._reset();
+    },
+
+    onRemove: function (map)
+    {
+        this._container.style.display = "none";   // the layer group is off: painted pixels must go with it
+        map.off({ moveend: this._reset, zoomend: this._reset, viewreset: this._reset, resize: this._reset, zoomanim: this._onAnimZoom }, this);
+        if (map.hasLayer(this._tooltip)) { map.removeLayer(this._tooltip); }
+        // Do NOT clear _list here: DrawAllLayers' UI-state restore does a remove+re-add cycle on every
+        // layer that stays checked; content must survive it (the old per-marker DOM groups did).
+    },
+
+    setMarkers: function (list)
+    {
+        this._list = list;
+        if (!this._map) { return; }                 // onAdd's _reset will draw it once added
+        if (this._map._animatingZoom)
+        {
+            // Mid-animation the pane carries a CSS transform; drawing final-view pixel coords now
+            // would land them wrong until the transform clears. Defer — but zoomend delivery is not
+            // guaranteed promptly (background tabs freeze the animation rAF), so retry on a timer.
+            var self = this;
+            if (!this._settleTimer)
+            {
+                this._settleTimer = setTimeout(function()
+                {
+                    self._settleTimer = null;
+                    if (self._map && self._map._animatingZoom) { StreamScheduleRedraw(); return; }
+                    self._reset();
+                }, 150);
+            }
+            return;
+        }
+        this._draw();
+    },
+
+    clearMarkers: function ()
+    {
+        this._list = [];
+        this._hits = [];
+        if (this._ctx) { this._clearCanvas(); }
+    },
+
+    _clearCanvas: function ()
+    {
+        var c = this._ctx;
+        c.save();
+        c.setTransform(1, 0, 0, 1, 0, 0);
+        c.clearRect(0, 0, c.canvas.width, c.canvas.height);
+        c.restore();
+    },
+
+    _reset: function ()
+    {
+        var map = this._map;
+        if (!map) { return; }
+
+        // Settle pass (moveend/zoomend/resize): ALWAYS redraw, even with an empty-looking list —
+        // the previous _draw may have run mid-zoom-animation where projection is unreliable
+        // (invalidateSize's animation at init once culled a full 711-marker list to zero hits).
+        var size = map.getSize();
+        var dpr = window.devicePixelRatio || 1;
+        this._dpr = dpr;
+        this._container.width = Math.round(size.x * dpr);
+        this._container.height = Math.round(size.y * dpr);
+        this._container.style.width = size.x + "px";
+        this._container.style.height = size.y + "px";
+
+        this._origin = map.containerPointToLayerPoint([0, 0]);
+        this._center = map.getCenter();
+        this._zoom = map.getZoom();
+        L.DomUtil.setTransform(this._container, this._origin, 1);
+        this._draw();
+    },
+
+    _draw: function ()
+    {
+        var map = this._map;
+        if (!map || !this._ctx) { return; }
+
+        this._clearCanvas();
+
+        var c = this._ctx;
+        var dpr = this._dpr;
+        c.setTransform(dpr, 0, 0, dpr, 0, 0);
+        c.textAlign = "center";
+        c.textBaseline = "middle";
+
+        this._hits = [];
+        var size = map.getSize();
+
+        for (var i = 0; i < this._list.length; i++)
+        {
+            var m = this._list[i];
+            var p = map.latLngToContainerPoint(m.latlng);
+            var left = p.x - m.ax;
+            var top = p.y - m.ay;
+            if (left + m.w < -40 || top + m.h < -40 || left > size.x + 40 || top > size.y + 40) { continue; }
+
+            if (m.img.complete && m.img.naturalWidth > 0)
+            {
+                c.drawImage(m.img, left, top, m.w, m.h);
+            }
+            c.fillStyle = "White";
+            c.font = m.fontSize + "px " + this._fontFamily;
+            c.fillText(m.text, left + m.w / 2, top + m.h * 0.32);
+
+            this._hits.push({ m: m, lp: p });   // layer-point anchored; transform-independent
+        }
+
+    },
+
+    _hit: function (layerPoint)
+    {
+        // Last drawn = topmost (largest blocks draw over small ones at the same spot).
+        for (var i = this._hits.length - 1; i >= 0; i--)
+        {
+            var h = this._hits[i];
+            var dx = layerPoint.x - h.lp.x;
+            var dy = layerPoint.y - h.lp.y;
+            if (dx >= -h.m.ax && dx <= h.m.w - h.m.ax && dy >= -h.m.ay && dy <= h.m.h - h.m.ay)
+            {
+                return h.m;
+            }
+        }
+        return null;
+    },
+
+    _onClick: function (e)
+    {
+        var map = this._map;
+        if (!map || !map.hasLayer(this)) { return; }
+        var hit = this._hit(e.layerPoint);
+        if (!hit) { return; }
+        this._helper.setLatLng(hit.latlng);
+        this._helper.street = hit.street;
+        this._helper.block = hit.block;
+        this._helper.popupID = hit.popupId;
+        this._helper.openPopup();
+    },
+
+    _onMouseMove: function (e)
+    {
+        var map = this._map;
+        if (!map || !map.hasLayer(this)) { return; }
+        var now = Date.now();
+        if (now - this._lastMoveAt < 80) { return; }
+        this._lastMoveAt = now;
+
+        var hit = this._hit(e.layerPoint);
+        if (hit)
+        {
+            this._tooltip.setLatLng(hit.latlng).setContent(hit.tooltipHtml);
+            if (!map.hasLayer(this._tooltip)) { map.addLayer(this._tooltip); }
+        }
+        else if (map.hasLayer(this._tooltip))
+        {
+            map.removeLayer(this._tooltip);
+        }
+    },
+
+    // Zoom animation: scale/translate the whole canvas like Leaflet's own canvas renderer
+    // (Renderer._updateTransform math, padding 0) instead of writing per-marker transforms.
+    _onAnimZoom: function (ev)
+    {
+        var map = this._map;
+        if (!map) { return; }
+        var scale = map.getZoomScale(ev.zoom, this._zoom);
+        var viewHalf = map.getSize().multiplyBy(0.5);
+        var currentCenterPoint = map.project(this._center, ev.zoom);
+        var topLeftOffset = viewHalf.multiplyBy(-scale).add(currentCenterPoint)
+            .subtract(map._getNewPixelOrigin(ev.center, ev.zoom));
+        L.DomUtil.setTransform(this._container, topLeftOffset, scale);
+    },
+});
+
+L.markerCanvasLayer = function () { return new MarkerCanvasLayer(); };
+
 // Draw numeric markers:
 const POPUP_OPTIONS 	= {maxWidth : 'auto', maxHeight : 'auto'};	// Used for all popups
 const TOOLTIP_OPTIONS 	= {opacity : 0.75 };
 function DrawNumericMarkers()
 {
-    var group = EnsurePersistentOverlay(NUMERIC_MARKERS_OVERLAY_NAME);
+    var canvas = EnsurePersistentOverlay(NUMERIC_MARKERS_OVERLAY_NAME);
     var viewBounds = theMap.getBounds().pad(0.2);
-    var seen = {};
+    var list = [];
 
     for (var currentStreet in assembledResults.streetResults)
     {
@@ -1080,65 +1322,25 @@ function DrawNumericMarkers()
             if (e.validTotal <= 0) { continue; }
             if (!GetBlockBounds(currentStreet, currentBlock).intersects(viewBounds)) { continue; }
 
-            var key = currentStreet + "|" + currentBlock;
-            seen[key] = true;
-
             var isLargestBlock = (parseInt(currentBlock) == parseInt(streetStat.maxBlock));
             var iconInfo = BlockMarkerIconInfo(e.maxBylaw, isLargestBlock);
-            var iconSig = iconInfo.iconClass + "|" + e.validTotal;
 
-            var entry = _drawCache.markers[key];
-            if (!entry)
-            {
-                var numberIcon = L.divIcon
-                ({
-                    className   : iconInfo.iconClass,
-                    iconSize    : iconInfo.iconDimensions,
-                    iconAnchor  : iconInfo.iconAnchorOffset,
-                    popupAnchor : [3, -40],
-                    html        : e.validTotal,
-                });
-
-                var newMarker = L.marker(streetObj.block[currentBlock].midPoint, {icon: numberIcon});
-
-                // Cache stuff required for interactions:
-                newMarker.on("popupopen", PolylineAndMarkerPopupOpenHandler);
-                newMarker.on("popupclose", PolylineAndMarkerPopupCloseHandler);
-                newMarker['street']   = currentStreet;
-                newMarker['block']    = currentBlock;
-                newMarker['popupID']  = currentBlock + currentStreet + "PopupID";
-
-                newMarker.bindTooltip(currentBlock + " " + escapeHtml(streetObj.fullName), TOOLTIP_OPTIONS);
-                newMarker.bindPopup('<div class="popupCanvasDiv"><canvas id="popupCanvas"></canvas></div>', POPUP_OPTIONS);
-
-                group.addLayer(newMarker);
-                _drawCache.markers[key] = { marker : newMarker, sig : iconSig };
-            }
-            else if (entry.sig !== iconSig)
-            {
-                // Restyle in place: handlers/tooltip/popup bindings survive an icon swap.
-                entry.marker.setIcon(L.divIcon
-                ({
-                    className   : iconInfo.iconClass,
-                    iconSize    : iconInfo.iconDimensions,
-                    iconAnchor  : iconInfo.iconAnchorOffset,
-                    popupAnchor : [3, -40],
-                    html        : e.validTotal,
-                }));
-                entry.sig = iconSig;
-            }
+            list.push({
+                latlng: streetObj.block[currentBlock].midPoint,
+                img: GetMarkerImage(iconInfo.iconClass),
+                w: iconInfo.iconDimensions[0], h: iconInfo.iconDimensions[1],
+                ax: iconInfo.iconAnchorOffset[0], ay: iconInfo.iconAnchorOffset[1],
+                text: "" + e.validTotal,
+                fontSize: isLargestBlock ? 32 : 18,
+                street: currentStreet,
+                block: currentBlock,
+                popupId: currentBlock + currentStreet + "PopupID",
+                tooltipHtml: currentBlock + " " + escapeHtml(streetObj.fullName),
+            });
         }
     }
 
-    // Remove markers whose block left the viewport or dropped to zero (year-range prune):
-    for (var drawnKey in _drawCache.markers)
-    {
-        if (!seen[drawnKey])
-        {
-            group.removeLayer(_drawCache.markers[drawnKey].marker);
-            delete _drawCache.markers[drawnKey];
-        }
-    }
+    canvas.setMarkers(list);
 }
 
 
