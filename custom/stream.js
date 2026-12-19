@@ -344,6 +344,13 @@ function StreamScheduleRedraw()
 
 	setTimeout(function() 
 	{
+		// Never rebuild mid-drag/mid-zoom; retry shortly after the gesture settles
+		if (_stream.interacting)
+		{
+			_stream.redrawScheduled = false;
+			setTimeout(function() { StreamScheduleRedraw(); }, 200);
+			return;
+		}
 		// Never rebuild layers while a popup is open (the rebuild would yank it shut); retry until it closes
 		if (document.querySelector('.leaflet-popup-content'))
 		{
@@ -585,6 +592,14 @@ async function StreamRefreshView(rangeChanged)
 
 // ---------- Additive-streaming helpers ----------
 
+function StreamHeavyBusy()
+{
+	// True whenever heavy O(all-tickets) rebuilds (heat layer, header chart) should be skipped:
+	// network queue busy, appends waiting, or the user is mid-drag/mid-zoom.
+	return StreamQueueBusy() || (_stream.pendingAppends && _stream.pendingAppends.length > 0) || _stream.interacting === true;
+}
+
+
 function StreamQueueBusy()
 {
 	return _stream.runningCount > 0 || _stream.pendingJobs.length > 0 ||
@@ -719,6 +734,9 @@ function StreamStreetTicketCount(street)
 }
 function StreamFlushPendingAppends(gen)
 {
+	// Never touch the results dict / layers mid-drag: frames would fight the rebuild.
+	// Records stay in pendingAppends (idempotent) and flush on dragend.
+	if (_stream.interacting) { return; }
 	if (!_stream.pendingAppends || _stream.pendingAppends.length == 0) { return; }
 
 	var flushList = _stream.pendingAppends;
@@ -832,6 +850,9 @@ function StreamOnQueueDrained()
 
 	if (_stream.retryTimer) { return; }	// unreachable-portal backoff owns its own countdown message
 
+	// All quiet: rebuild the heavy layers (heat + header chart) that per-flush redraws skipped while streaming.
+	ComputeAssembledResultsStats();
+	DrawAllLayers(true);
 }
 
 
@@ -991,6 +1012,16 @@ async function StreamSearchJump(streetName)
 
 function StreamBindMapEvents()
 {
+	theMap.on("dragstart zoomstart", function() { _stream.interacting = true; });
+	theMap.on("dragend zoomend", function()
+	{
+		setTimeout(function()
+		{
+			_stream.interacting = false;
+			StreamFlushPendingAppends(_stream.viewGen);
+			StreamScheduleRedraw();
+		}, 120);
+	});
 	theMap.on("moveend zoomend", function() 
 	{
 		clearTimeout(_stream.moveendTimer);
