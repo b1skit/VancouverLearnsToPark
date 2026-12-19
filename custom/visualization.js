@@ -2238,12 +2238,44 @@ async function QueryParkingTicketDB(streetNames, DBURL)
     
     var searchString 	= DBURL + searchQuery + searchRows + dateString + bylawString;
     
-    const searchResults = await fetch(searchString);
-    const streetCenters = await searchResults.json(); // Comes already parsed as an object
-
-    return streetCenters;
+    return await PortalFetchJSON(searchString);
 }
 
+
+
+// Shared portal fetch with hard timeout + typed errors (__timeout/__status/__retryAfter), mirroring
+// StreamFetchChunk: geometry/ticket queries are portal calls too and used to hang with no message.
+async function PortalFetchJSON(url)
+{
+    var timeoutMs = (typeof window.STREAM_CHUNK_TIMEOUT_MS === "number") ? window.STREAM_CHUNK_TIMEOUT_MS : 45000;
+    var controller = new AbortController();
+    var timer = setTimeout(function() { controller.__timedOut = true; controller.abort(); }, timeoutMs);
+    var response;
+    try
+    {
+        response = await fetch(url, { signal: controller.signal });
+    }
+    catch (fetchErr)
+    {
+        if (controller.__timedOut)
+        {
+            var te = new Error("portal timeout after " + Math.round(timeoutMs / 1000) + "s");
+            te.__timeout = true;
+            throw te;
+        }
+        throw fetchErr;
+    }
+    finally { clearTimeout(timer); }
+    if (!response.ok)
+    {
+        var he = new Error("portal HTTP " + response.status);
+        he.__status = response.status;
+        var ra = response.headers ? response.headers.get("Retry-After") : null;
+        if (ra && /^\d+$/.test(ra)) { he.__retryAfter = parseInt(ra, 10) * 1000; }
+        throw he;
+    }
+    return await response.json();
+}
 
 // Get a JSON object containing all of the VISIBLE latlng points required to draw a line down a street.
 // Note: If streetName == "", this function will return all VISIBLE streets
@@ -2264,10 +2296,7 @@ async function GetStreetLatLngs(streetName, searchBounds = "")
     
     var searchString 	= publicStreetsDBURL + searchQuery + searchRows + searchBounds;
     
-    const searchResults = await fetch(searchString);
-    const streetCenters = await searchResults.json(); // Comes already parsed as an object
-    
-    return streetCenters;
+    return await PortalFetchJSON(searchString);
 }
 
 
