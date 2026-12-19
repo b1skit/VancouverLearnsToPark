@@ -486,6 +486,7 @@ function InitializeResultsDict()
     if (_dateHasChanged)
     {
         if (typeof _drawCache !== "undefined") { InvalidateDrawCaches(); }
+        _statsCache = {};   // dict rebuilt wholesale: per-street tallies no longer own any data
         assembledResults = 
         {
             streetResults 	: {},
@@ -2350,64 +2351,122 @@ async function AssembleResultsDict(targetStreet)
 
 
 // Helper function: Computes stats for the data contained in assembledResults
+// Per-street stat tallies, maintained INCREMENTALLY: the per-ticket scan runs only over the tail
+// appended since the last pass (records are push-only). A street whose tally's owning object was
+// replaced (pan-back refetch after LRU evict) or whose blocks SHRANK (year prune) recounts fully.
+// Before this, every debounced redraw rescanned all ~400k tickets: 79 calls / 25.0 s of main-thread
+// per cold load, peaking at 591 ms per drain redraw (the "chunky while it loads" cost).
+var _statsCache = {};
+
+function NewStreetTally(owner)
+{
+    return {
+        owner          : owner,
+        total          : 0,
+        weekdayTotals  : [0,0,0,0,0,0,0],
+        bylawTotals    : {},
+        statusTotals   : {},
+        weekdayBylaw   : [{}, {}, {}, {}, {}, {}, {}],
+        blockCounts    : {},
+        seenBlocks     : {},
+        maxBlockCount  : 0,
+        maxBlockNumber : "",
+        numLatLngs     : 0,
+    };
+}
+
+function StreetTallyFresh(streetObj, tally)
+{
+    // A block losing length = year prune / eviction on the same object: recount the street fully.
+    if (!tally || tally.owner !== streetObj) { return false; }
+    for (var blk in tally.blockCounts)
+    {
+        var b = streetObj.block[blk];
+        if (!b || b.infractions.length < tally.blockCounts[blk]) { return false; }
+    }
+    return true;
+}
+
+function AddTicketToTally(tally, record)
+{
+    tally.total++;
+    tally.weekdayTotals[record.weekday]++;
+    tally.bylawTotals[record.bylaw] = (tally.bylawTotals[record.bylaw] || 0) + 1;
+    tally.statusTotals[record.status] = (tally.statusTotals[record.status] || 0) + 1;
+    var wb = tally.weekdayBylaw[record.weekday];
+    wb[record.bylaw] = (wb[record.bylaw] || 0) + 1;
+}
+
 function ComputeAssembledResultsStats()
 {
     InitializeStats();
 
-    // Compute stats:
     for (var currentStreet in assembledResults.streetResults)
     {
-        // Header chart scope = streets currently in view (additive streaming keeps off-screen data loaded but out of scope):
+        var streetObj = assembledResults.streetResults[currentStreet];
+        var tally = _statsCache[currentStreet];
+
+        if (!StreetTallyFresh(streetObj, tally))
+        {
+            tally = _statsCache[currentStreet] = NewStreetTally(streetObj);
+        }
+
+        for (var currentBlock in streetObj.block)
+        {
+            var infractions = streetObj.block[currentBlock].infractions;
+            var already = tally.blockCounts[currentBlock] || 0;
+
+            for (var i = already; i < infractions.length; i++) { AddTicketToTally(tally, infractions[i]); }
+
+            if (infractions.length !== already)
+            {
+                tally.blockCounts[currentBlock] = infractions.length;
+                if (infractions.length > tally.maxBlockCount)
+                {
+                    tally.maxBlockCount  = infractions.length;
+                    tally.maxBlockNumber = currentBlock;
+                }
+                // (latLngs are summed once per block below, ticketless blocks included.)
+            }
+
+            if (!tally.seenBlocks[currentBlock])
+            {
+                tally.seenBlocks[currentBlock] = 1;
+                for (var ll = 0; ll < streetObj.block[currentBlock].latLngs.length; ll++)
+                {
+                    tally.numLatLngs += streetObj.block[currentBlock].latLngs[ll].length;
+                }
+            }
+
+            // Legacy flag (dormant button flow reads it): keep setting it.
+            streetObj.block[currentBlock].alreadyProcessed = true;
+        }
+
+        // Header chart + sidebar totals scope = streets currently in view (unchanged semantics):
         if (typeof _stream !== "undefined" && _stream.visibleStreets && !_stream.visibleStreets[currentStreet]) { continue; }
 
-        var streetTotal = 0;
-        for (var currentBlock in assembledResults.streetResults[currentStreet].block)
+        assembledResults.stats.totalInfractions += tally.total;
+        assembledResults.stats.numLatLngs       += tally.numLatLngs;
+
+        for (var d = 0; d < 7; d++) { assembledResults.stats.weekdayTotals[d] += tally.weekdayTotals[d]; }
+        for (var bl in tally.bylawTotals)  { assembledResults.stats.bylawTotals[bl] += tally.bylawTotals[bl]; }
+        for (var st in tally.statusTotals) { assembledResults.stats.statusTotals[st] += tally.statusTotals[st]; }
+        for (var wd = 0; wd < 7; wd++)
         {
-            // Total infractions
-            assembledResults.stats.totalInfractions += assembledResults.streetResults[currentStreet].block[currentBlock].infractions.length;
-
-            // Per-street infractions:
-            streetTotal += assembledResults.streetResults[currentStreet].block[currentBlock].infractions.length;
-
-            // Max infraction for a single block:
-            if (assembledResults.streetResults[currentStreet].block[currentBlock].infractions.length > assembledResults.stats.maximums.block.count)
-            {
-                assembledResults.stats.maximums.block.count 		= assembledResults.streetResults[currentStreet].block[currentBlock].infractions.length;
-                assembledResults.stats.maximums.block.streetName 	= currentStreet;
-                assembledResults.stats.maximums.block.blockNumber 	= currentBlock;
-            }
-
-            // Per-infraction stats:
-            for (var currentInfraction = 0; currentInfraction < assembledResults.streetResults[currentStreet].block[currentBlock].infractions.length; currentInfraction++)
-            {
-                var currentWeekday 	= assembledResults.streetResults[currentStreet].block[currentBlock].infractions[currentInfraction].weekday;
-                var currentBylaw 	= assembledResults.streetResults[currentStreet].block[currentBlock].infractions[currentInfraction].bylaw;
-
-                assembledResults.stats.weekdayTotals[currentWeekday]++;
-                assembledResults.stats.bylawTotals[currentBylaw]++;
-                assembledResults.stats.statusTotals[assembledResults.streetResults[currentStreet].block[currentBlock].infractions[currentInfraction].status]++;
-
-                assembledResults.stats.weekdayBylawTotals[currentWeekday][currentBylaw]++;
-            }
-            
-            // Add debug stats:
-            for (latLngArr = 0; latLngArr < assembledResults.streetResults[currentStreet].block[currentBlock].latLngs.length; latLngArr++)
-            {
-                assembledResults.stats.numLatLngs += assembledResults.streetResults[currentStreet].block[currentBlock].latLngs[latLngArr].length;
-            }
-            
-
-            // Set the processed flag
-            assembledResults.streetResults[currentStreet].block[currentBlock].alreadyProcessed = true;
+            for (var bl2 in tally.weekdayBylaw[wd]) { assembledResults.stats.weekdayBylawTotals[wd][bl2] += tally.weekdayBylaw[wd][bl2]; }
         }
 
-        // Update per-street infraction maximums:
-        if (streetTotal > assembledResults.stats.maximums.street.count)
+        if (tally.maxBlockCount > assembledResults.stats.maximums.block.count)
         {
-            assembledResults.stats.maximums.street.count 		= streetTotal;
-            assembledResults.stats.maximums.street.streetName 	= currentStreet;
+            assembledResults.stats.maximums.block.count      = tally.maxBlockCount;
+            assembledResults.stats.maximums.block.streetName = currentStreet;
+            assembledResults.stats.maximums.block.blockNumber = tally.maxBlockNumber;
         }
-        
+        if (tally.total > assembledResults.stats.maximums.street.count)
+        {
+            assembledResults.stats.maximums.street.count      = tally.total;
+            assembledResults.stats.maximums.street.streetName = currentStreet;
+        }
     }
 }
 
