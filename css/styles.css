@@ -310,13 +310,6 @@ p.checkbox_and_label label
 
 .year-range-slider { touch-action: pan-y; }
 
-.year-range-hint
-{
-	font-size: 12px;
-	color: #555;
-	line-height: 1.35;
-	margin-top: 2px;
-}
 
 .stream-status
 {
