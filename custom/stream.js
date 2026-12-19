@@ -10,7 +10,9 @@
 
 const MIN_LOAD_ZOOM 				= 14;	// Below this zoom the viewport contains too many streets to stream usefully
 const STREAM_BATCH_STREETS 			= 8;		// Streets per portal request (results are split back into per-street cache entries)
-const STREAM_MAX_CONCURRENT 			= 4;		// Parallel portal requests (kept polite: the portal rate-limits aggressively)
+const STREAM_MAX_CONCURRENT 			= 4;		// Parallel portal requests (adaptive: drops under failure, recovers on success)
+const STREAM_CHUNK_TIMEOUT_MS 			= 45000;	// Hard per-request timeout (portal measured ~19s worst under 12-way load; phones stall sooner)
+const STREAM_MONTH_CONCURRENCY 			= 2;		// Month-subdivision requests in flight at once
 const STREAM_LAUNCH_STAGGER_MS 		= 250;		// Minimum spacing between request launches
 const STREAM_RETRY_DELAY_MS 			= 3000;
 const STREAM_REDRAW_DEBOUNCE_MS 		= 350;
@@ -219,12 +221,45 @@ async function StreamFetchChunk(dsID, streetNames, year, month, signal)
 
 	var url = _stream.datasetURLForId[dsID] + searchQuery + "&rows=" + MAX_SEARCH_ROWS + refineString + bylawString;
 
-	var response = await fetch(url, { signal: signal });
-	if (!response.ok)
+	// Hard timeout: without one, a stalled connection (cellular handoff, portal gateway hang) parks a queue
+	// slot for minutes with no message. Timeout is window-overridable for testing.
+	// IMPORTANT: the timer stays armed through response.json() too — a stalled BODY download is the
+	// common mobile failure, and clearing on headers would leave it unguarded.
+	var timeoutMs = (typeof window.STREAM_CHUNK_TIMEOUT_MS === "number") ? window.STREAM_CHUNK_TIMEOUT_MS : STREAM_CHUNK_TIMEOUT_MS;
+	var timeoutController = new AbortController();
+	var timer = setTimeout(function() { timeoutController.__timedOut = true; timeoutController.abort(); }, timeoutMs);
+	var outerAbort = function() { timeoutController.abort(); };
+	if (signal) { signal.addEventListener("abort", outerAbort, { once: true }); }
+
+	var jsonResult;
+	try
 	{
-		throw new Error("portal HTTP " + response.status + " for " + dsID);
+		var response = await fetch(url, { signal: timeoutController.signal });
+		if (!response.ok)
+		{
+			var he = new Error("portal HTTP " + response.status + " for " + dsID);
+			he.__status = response.status;
+			var ra = response.headers ? response.headers.get("Retry-After") : null;
+			if (ra && /^\d+$/.test(ra)) { he.__retryAfter = parseInt(ra, 10) * 1000; }
+			throw he;
+		}
+		jsonResult = await response.json();
 	}
-	var jsonResult = await response.json();
+	catch (fetchErr)
+	{
+		if (timeoutController.__timedOut && !fetchErr.__status)
+		{
+			var te = new Error("portal timeout after " + Math.round(timeoutMs / 1000) + "s");
+			te.__timeout = true;
+			throw te;
+		}
+		throw fetchErr;
+	}
+	finally
+	{
+		clearTimeout(timer);
+		if (signal) { signal.removeEventListener("abort", outerAbort); }
+	}
 
 	if (typeof jsonResult.nhits !== "number" || !Array.isArray(jsonResult.records))
 	{
@@ -264,18 +299,26 @@ async function StreamEnsureYear(streets, year, gen, signal)
 			return result;	// Complete: below the cap
 		}
 
-		// Hit the cap: subdivide. Prefer halving the street batch; fall back to months; then accept (impossible in practice).
-		if (batchStreets.length > 1 && depth < 8)
-		{
-			var half = Math.ceil(batchStreets.length / 2);
-			var leftResult = await fetchComplete(batchStreets.slice(0, half), month, depth + 1);
-			var rightResult = await fetchComplete(batchStreets.slice(half), month, depth + 1);
-			if (!leftResult || !rightResult) { return null; }
-			return { records: leftResult.records.concat(rightResult.records), nhits: leftResult.nhits + rightResult.nhits, _complete: true };
-		}
-		else if (month == null && batchStreets.length == 1)
+		// Hit the cap: subdivide. Months FIRST (12 requests keep all 8 streets batched, vs street-halving
+		// exploding to 8x12 = 96 requests per busy batch — the old order was the request-storm the portal throttles).
+		// Street-halving only inside a month that STILL caps (rare); then accept partial (practically impossible).
+		if (month == null && depth < 8)
 		{
 			// Month subdivisions run 4-at-a-time: a sequential 12-month loop cost ~15 s for one busy street-year
+			// Promise-based semaphore (NOT setTimeout polling: backgrounded tabs throttle timers to
+			// ~1/min, which froze month dispatch entirely — verified in testing).
+			var semWaiting = [];
+			var semActive = 0;
+			function semAcquire()
+			{
+				if (semActive < STREAM_MONTH_CONCURRENCY) { semActive++; return Promise.resolve(); }
+				return new Promise(function(res) { semWaiting.push(res); });
+			}
+			function semRelease()
+			{
+				var next = semWaiting.shift();
+				if (next) { next(); } else { semActive--; }
+			}
 			var monthPromises = [];
 			for (var m = 1; m <= 12; m++)
 			{
@@ -283,11 +326,7 @@ async function StreamEnsureYear(streets, year, gen, signal)
 				{
 					var p = (async function() 
 					{
-						while (_stream.runningMonthFetches >= 4) 
-						{ 
-							await new Promise(function(r) { setTimeout(r, 120); }); 
-						}
-						_stream.runningMonthFetches++;
+						await semAcquire();
 						try 
 						{
 							var mr = await fetchComplete(batchStreets, mo, depth + 1);
@@ -299,7 +338,7 @@ async function StreamEnsureYear(streets, year, gen, signal)
 							}
 							return mr;
 						}
-						finally { _stream.runningMonthFetches--; }
+						finally { semRelease(); }
 					})();
 					monthPromises.push(p);
 				})(m);
@@ -312,6 +351,14 @@ async function StreamEnsureYear(streets, year, gen, signal)
 				allRecords = allRecords.concat(monthResults[mi].records);
 			}
 			return { records: allRecords, nhits: allRecords.length, _complete: true };
+		}
+		else if (batchStreets.length > 1 && depth < 8)
+		{
+			var half = Math.ceil(batchStreets.length / 2);
+			var leftResult = await fetchComplete(batchStreets.slice(0, half), month, depth + 1);
+			var rightResult = await fetchComplete(batchStreets.slice(half), month, depth + 1);
+			if (!leftResult || !rightResult) { return null; }
+			return { records: leftResult.records.concat(rightResult.records), nhits: leftResult.nhits + rightResult.nhits, _complete: true };
 		}
 
 		console.warn("stream.js: single street-month still exceeds the row cap; partial data accepted", batchStreets, year, month);
@@ -581,12 +628,50 @@ async function StreamRefreshView(rangeChanged)
 		// The portal is unreachable (network, WAF, gateway hiccup): honest message + exponential auto-retry.
 		// Previously this rejection escaped silently and users saw an endless loading indicator with nothing on the map.
 		console.warn("stream.js: view refresh failed", String(err).slice(0, 140));
-		var secs = Math.round(_stream.retryDelay / 1000);
-		StreamUpdateStatus("\u26A0 Can\u2019t reach the city portal \u2014 retrying in " + secs + "s");
+		_stream.lastChunkError = err;
+		if (err && (err.__timeout || err.__status == 429 || err.__status == 503 || err.__status == 403))
+		{
+			StreamShedConcurrency(err);
+		}
 		var delay = _stream.retryDelay;
+		if (err && err.__retryAfter) { delay = Math.max(delay, err.__retryAfter); }
+		StreamUpdateStatus(StreamPortalMessage(err, delay));
 		_stream.retryDelay = Math.min(_stream.retryDelay * 2, 60000);
 		_stream.retryTimer = setTimeout(function() { _stream.retryTimer = null; StreamRefreshView(false); }, delay);
 	}
+}
+
+
+function StreamPortalMessage(err, delayMs)
+{
+	// Name the actual failure: an unreachable network, a rate limiter and a slow portal need
+	// different user expectations. Previously every error claimed "can't reach", which was wrong
+	// most of the time (the portal answers; it is just slow under load).
+	var secs = Math.max(1, Math.round((delayMs || _stream.retryDelay) / 1000));
+	if (err && err.__timeout) { return "\u26A0 City portal is slow (it is busy) \u2014 retrying in " + secs + "s"; }
+	if (err && (err.__status == 429 || err.__status == 503)) { return "\u26A0 City portal is rate-limiting us \u2014 pausing " + secs + "s"; }
+	if (err && err.__status == 403) { return "\u26A0 City portal temporarily blocked us \u2014 retrying in " + secs + "s"; }
+	return "\u26A0 Can\u2019t reach the city portal \u2014 retrying in " + secs + "s";
+}
+
+
+function StreamShedConcurrency(err)
+{
+	// The portal degrades badly under concurrency (2.5s -> ~19s per request at 12-way load), and phones
+	// then time out — the app was causing its own failures. Drop one slot per incident (floor 1),
+	// recover one slot per clean 30s window.
+	var cur = _stream.maxConcurrent || STREAM_MAX_CONCURRENT;
+	_stream.maxConcurrent = Math.max(1, cur - 1);
+	if (_stream.concurrencyRecoverTimer) { clearTimeout(_stream.concurrencyRecoverTimer); }
+	_stream.concurrencyRecoverTimer = setTimeout(function()
+	{
+		_stream.concurrencyRecoverTimer = null;
+		if (_stream.maxConcurrent && _stream.maxConcurrent < STREAM_MAX_CONCURRENT)
+		{
+			_stream.maxConcurrent++;
+			StreamPumpJobQueue();
+		}
+	}, 30000);
 }
 
 
@@ -755,7 +840,7 @@ function StreamFlushPendingAppends(gen)
 
 function StreamPumpJobQueue()
 {
-	while (_stream.runningCount < STREAM_MAX_CONCURRENT && _stream.pendingJobs.length > 0)
+	while (_stream.runningCount < (_stream.maxConcurrent || STREAM_MAX_CONCURRENT) && _stream.pendingJobs.length > 0)
 	{
 		var entry = _stream.pendingJobs.shift();
 
@@ -781,6 +866,13 @@ function StreamPumpJobQueue()
 				{
 					if (err.name != "AbortError")
 					{
+						// The portal degrades hard under concurrency (2.5s -> 19s at 12-way). Slow/429/403 responses
+						// mean we are the cause: shed concurrency for a cooldown instead of hammering it.
+						if (err.__timeout || err.__status == 429 || err.__status == 503 || err.__status == 403)
+						{
+							StreamShedConcurrency(err);
+						}
+						_stream.lastChunkError = err;
 						if (!entry.retried)
 						{
 							entry.retried = true;
@@ -796,6 +888,12 @@ function StreamPumpJobQueue()
 				}
 
 				_stream.runningCount--;
+				_stream.cleanStreak = (_stream.cleanStreak || 0) + 1;
+				if (_stream.cleanStreak >= 8 && _stream.maxConcurrent && _stream.maxConcurrent < STREAM_MAX_CONCURRENT)
+				{
+					_stream.cleanStreak = 0;
+					_stream.maxConcurrent++;
+				}
 				if (!requeued && entry.gen == _stream.viewGen)
 				{
 					_stream.doneJobsThisView++;
@@ -806,7 +904,7 @@ function StreamPumpJobQueue()
 					}
 					else
 					{
-						StreamUpdateStatus("Loading " + Math.min(_stream.doneJobsThisView + 1, _stream.totalJobsThisView) + "/" + _stream.totalJobsThisView + " data chunks" + (_stream.omittedNote ? " \u00b7 " + _stream.omittedNote : "") + "...");
+						StreamUpdateStatus("Loading " + Math.min(_stream.doneJobsThisView + 1, _stream.totalJobsThisView) + "/" + _stream.totalJobsThisView + " data chunks..." + (_stream.omittedNote ? " \u00b7 " + _stream.omittedNote : ""));
 					}
 				}
 				StreamPumpJobQueue();
@@ -831,7 +929,19 @@ function StreamOnQueueDrained()
 	{
 		var retryList = _stream.failedJobs;
 		_stream.failedJobs = [];
-		StreamUpdateStatus("\u26A0 " + retryList.length + " data chunks failed \u2014 retrying in " + (STREAM_FAIL_RETRY_MS / 1000) + "s");
+		_stream.failAttempt = Math.min((_stream.failAttempt || 0) + 1, 3);
+		var failDelay = Math.min(STREAM_FAIL_RETRY_MS * _stream.failAttempt, 90000) + Math.round(Math.random() * 1500);
+		if (_stream.lastChunkError && (_stream.lastChunkError.__timeout || _stream.lastChunkError.__status))
+		{
+			var kind = _stream.lastChunkError.__timeout ? "portal is slow" :
+				(_stream.lastChunkError.__status == 429 || _stream.lastChunkError.__status == 503 ? "portal is rate-limiting" :
+				(_stream.lastChunkError.__status == 403 ? "portal blocked us" : "portal HTTP " + _stream.lastChunkError.__status));
+			StreamUpdateStatus("\u26A0 " + retryList.length + " data chunks failed (" + kind + ") \u2014 retrying in " + Math.round(failDelay / 1000) + "s");
+		}
+		else
+		{
+			StreamUpdateStatus("\u26A0 " + retryList.length + " data chunks failed \u2014 retrying in " + Math.round(failDelay / 1000) + "s");
+		}
 		_stream.failRetryTimer = setTimeout(function()
 		{
 			_stream.failRetryTimer = null;
@@ -844,11 +954,15 @@ function StreamOnQueueDrained()
 					}
 				}
 			StreamPumpJobQueue();
-		}, STREAM_FAIL_RETRY_MS);
+		}, failDelay);
 		return;
 	}
 
 	if (_stream.retryTimer) { return; }	// unreachable-portal backoff owns its own countdown message
+
+	// All quiet: a clean drain resets the failure escalation ladder.
+	_stream.failAttempt = 0;
+	_stream.lastChunkError = null;
 
 	// All quiet: rebuild the heavy layers (heat + header chart) that per-flush redraws skipped while streaming.
 	ComputeAssembledResultsStats();
