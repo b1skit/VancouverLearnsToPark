@@ -486,7 +486,7 @@ function InitializeResultsDict()
     if (_dateHasChanged)
     {
         if (typeof _drawCache !== "undefined") { InvalidateDrawCaches(); }
-        _statsCache = {};   // dict rebuilt wholesale: per-street tallies no longer own any data
+        _statsCache = {};   // dict rebuilt wholesale; NOTE tallies DO pin data via owner (the street object) - StreamEvictIfNeeded must delete entries for evicted streets (see scripts/test_evict_stats_leak.mjs)
         assembledResults = 
         {
             streetResults 	: {},

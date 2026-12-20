@@ -795,6 +795,7 @@ function StreamEvictIfNeeded()
 	for (var c = 0; c < candidates.length && _stream.totalAppended > STREAM_EVICT_TO; c++)
 	{
 		delete assembledResults.streetResults[candidates[c].street];
+		delete _statsCache[candidates[c].street];	// the tally's owner field pins the evicted street object (and through it every ticket array) - without this the LRU ceiling is a floor: each eviction cycle strands ~200k tickets for the whole session
 		_stream.totalAppended -= candidates[c].count;
 		evicted = true;
 	}
